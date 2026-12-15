@@ -11,7 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urljoin
 
-from playwright.sync_api import BrowserContext, Dialog, Locator, Page
+from playwright.sync_api import BrowserContext, Dialog, Locator, Page, Response
 from playwright.sync_api import Error as PlaywrightError
 
 from adapters.browser_utils import click_and_follow, first_visible, goto_with_backoff, settle
@@ -515,11 +515,37 @@ class UOttawaCoopApplier:
             result.status = ApplicationStatus.SKIPPED_NEEDS_REVIEW if review else ApplicationStatus.DECLINED
             result.reason = result.approval.reason or result.reason
             return result
-        submit.click()
-        settle(form_page)
+        sso_redirected = False
+
+        def _watch_response(resp: Response) -> None:
+            nonlocal sso_redirected
+            if (
+                resp.request.is_navigation_request()
+                and resp.request.frame == form_page.main_frame
+                and (
+                    self.navigator.is_sso_url(resp.url)
+                    or self.navigator.is_sso_url(resp.headers.get("location", ""))
+                )
+            ):
+                sso_redirected = True
+
+        form_page.on("response", _watch_response)
+        clicked = False
+        try:
+            try:
+                # Wait for the post-submit navigation (and any 302 redirect) to finish before checking.
+                with form_page.expect_navigation(wait_until="load", timeout=5000):
+                    submit.click()
+                    clicked = True
+            except PlaywrightError:
+                if not clicked:
+                    raise
+            settle(form_page)
+        finally:
+            form_page.remove_listener("response", _watch_response)
         self.throttle.pause(2)
         # Unconfirmed submits are never recorded as applied, so they're retried and shown to you.
-        if self.navigator.on_sso(form_page):
+        if sso_redirected or self.navigator.on_sso(form_page):
             result.status = ApplicationStatus.SUBMIT_UNCONFIRMED
             result.reason = "session expired after Submit"
             result.screenshot = self._screenshot(form_page, posting, "submit-unconfirmed")

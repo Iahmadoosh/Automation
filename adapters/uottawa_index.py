@@ -99,9 +99,12 @@ class IndexNavigator:
 
     # ------------------------------------------------------------ tier 1: SSO + dashboard
 
-    def _on_sso(self, page: Page) -> bool:
-        host = urlparse(page.url).hostname or ""
+    def is_sso_url(self, url: str) -> bool:
+        host = urlparse(url).hostname or ""
         return any(host.endswith(h) for h in self.selectors.login_hosts)
+
+    def _on_sso(self, page: Page) -> bool:
+        return self.is_sso_url(page.url)
 
     def on_sso(self, page: Page) -> bool:
         return self._on_sso(page)
