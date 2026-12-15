@@ -364,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_companies=settings.allow_companies,
             block_companies=settings.block_companies,
             block_keywords=settings.block_keywords,
+            skip_keywords=settings.skip_keywords,
             timeout=settings.llm_answer_timeout,
         )
 

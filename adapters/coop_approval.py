@@ -41,6 +41,10 @@ def approval_text(result: ApplicationResult) -> str:
     lines = [
         "Submit this application?",
         f"{result.title} @ {result.company or '?'}",
+    ]
+    if result.term:
+        lines.append(f"Term: {result.term}")
+    lines += [
         f"Location: {result.location or 'n/a'}",
         f"Deadline: {result.deadline or 'n/a'}",
     ]

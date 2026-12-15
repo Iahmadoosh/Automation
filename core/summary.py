@@ -55,8 +55,9 @@ def _parse_deadline(text: str) -> date | None:
 
 
 def _job(entry: dict) -> str:
+    term = f" [{entry['term']}]" if entry.get("term") else ""
     fit = f" (fit {entry['fit_score']})" if entry.get("fit_score") is not None else ""
-    return f"{entry.get('title') or 'Unknown'} @ {entry.get('company') or '?'}{fit}"
+    return f"{entry.get('title') or 'Unknown'} @ {entry.get('company') or '?'}{term}{fit}"
 
 
 def load_drafts(path: Path) -> list[Draft]:

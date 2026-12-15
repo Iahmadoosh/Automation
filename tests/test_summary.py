@@ -67,7 +67,10 @@ def test_skips_for_review_and_low_fit_are_reported_with_fit_scores(tmp_path):
 
 def test_messages_include_counts_and_one_message_per_draft(tmp_path):
     coop = tmp_path / "coop"
-    write(coop / "run-live-20261124-090000.json", [entry("A", "submitted", cv_path="output/cvs/a/cv.pdf")])
+    write(
+        coop / "run-live-20261124-090000.json",
+        [entry("A", "submitted", cv_path="output/cvs/a/cv.pdf", term="2027, Winter")],
+    )
     drafts = [
         {
             "name": "Sam Lee",
@@ -91,7 +94,7 @@ def test_messages_include_counts_and_one_message_per_draft(tmp_path):
     assert "Applied: 1" in messages[0]
     assert "Connections found: 2" in messages[0]
     assert "Messages drafted: 2" in messages[0]
-    assert "- A @ Acme" in messages[0]
+    assert "- A @ Acme [2027, Winter]" in messages[0]
     assert "Tailored CVs made: 1" in messages[0]
     assert messages[1].startswith("Draft 1/2: Sam Lee")
     assert messages[1].endswith("Hi Sam!")

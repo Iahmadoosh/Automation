@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from core.config import DEFAULT_SKIP_KEYWORDS
 from engine.llm import LLMClient, extract_json
 
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9+#.-]*[a-z0-9+#]|[a-z]{2,}")
@@ -107,6 +108,25 @@ _KNOWN_TECH = frozenset(
         "solidworks",
     }
 )
+_HARD_BLOCKER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:top\s+secret|secret\s+clearance|reliability\s+status|enhanced\s+reliability"
+            r"|security\s+clearance|nato\s+secret)\b",
+            re.IGNORECASE,
+        ),
+        "security clearance required",
+    ),
+    (
+        re.compile(r"\b(?:controlled\s+goods|cgp\s+clearance|itar)\b", re.IGNORECASE),
+        "controlled goods requirement",
+    ),
+    (
+        re.compile(r"\b(?:[5-9]|\d{2})\+?\s*years?\s+(?:of\s+)?experience\b", re.IGNORECASE),
+        "5+ years of experience required",
+    ),
+)
+
 _RED_FLAG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:senior|staff|principal|lead)\b", re.IGNORECASE), "Seniority mismatch"),
     (
@@ -128,16 +148,23 @@ _RED_FLAG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 FIT_SYSTEM_PROMPT = (
-    "You evaluate how well a university co-op job posting fits a student's resume and profile.\n"
-    'Reply with ONLY a JSON object: {"score": <int 0-100>, "reasons": [<short strings>], '
-    '"red_flags": [<short strings>]}.\n'
-    "Scoring guide:\n"
-    "- 80-100: strong alignment with the student's skills, program, and projects.\n"
-    "- 60-79: reasonable fit; most core skills match or are transferable.\n"
-    "- 40-59: weak fit; significant missing domain/stack or tangential discipline.\n"
-    "- 0-39: poor fit; unrelated discipline, senior role, or hard disqualifier.\n"
-    "Include concrete red_flags for hard mismatches (e.g. unrelated engineering discipline, "
-    "senior experience requirement, mandatory clearance or language not in resume). "
+    "You evaluate how well a university co-op job posting fits a Computer Science student's resume and "
+    "profile. The candidate is looking for any internship in computing.\n"
+    'Reply with ONLY a JSON object: {"score": <int 0-100>, "cs_related": <bool>, '
+    '"reasons": [<short strings>], "red_flags": [<short strings>]}.\n'
+    "Role relevance rules:\n"
+    "- CS-related roles (software, web/mobile, AI/ML, data, cybersecurity, cloud, DevOps, "
+    "IT/systems administration, software QA/testing): set cs_related=true and score 0-100 on skill "
+    "and eligibility fit:\n"
+    "  * 80-100: strong alignment with the student's skills, program, and projects.\n"
+    "  * 60-79: reasonable fit; most core skills match or are transferable.\n"
+    "  * 40-59: weak fit; significant missing domain/stack or tangential discipline.\n"
+    "  * 0-39: poor fit; hard disqualifier or major mismatch.\n"
+    "- Not CS-related roles (sales, marketing, retail, business analysis without a software focus, "
+    "electrical/electronics/mechanical/aerospace engineering): set cs_related=false, score=0, and "
+    'include "not computer-science related" in red_flags.\n'
+    "- Hard blockers (security clearance, controlled goods, an explicit requirement for a degree the "
+    "student doesn't have, or 5+ years of experience): set score=0 and name the blocker in red_flags.\n"
     "Keep reasons and red_flags concise (at most 4 items each). No markdown or commentary outside JSON."
 )
 
@@ -180,6 +207,7 @@ def check_blocklist(
     allow_companies: Sequence[str] = (),
     block_companies: Sequence[str] = (),
     block_keywords: re.Pattern[str] | None = None,
+    skip_keywords: re.Pattern[str] | None = None,
 ) -> str | None:
     """Return a block reason before calling the LLM, or None if the posting is allowed."""
     company = (posting.company or "").strip()
@@ -190,11 +218,17 @@ def check_blocklist(
             cleaned = entry.strip()
             if cleaned and cleaned.lower() in company_lower:
                 return f"blocked company ({cleaned})"
+    blob = "\n".join(filter(None, (posting.title, posting.company, posting.description)))
     if block_keywords is not None:
-        blob = "\n".join(filter(None, (posting.title, posting.company, posting.description)))
         match = block_keywords.search(blob)
         if match:
             return f"blocked keyword ({match.group(0)!r})"
+    if skip_keywords is not None and skip_keywords.search(posting.title or ""):
+        return "not computer-science related"
+    text_for_blockers = "\n".join(filter(None, (posting.title, posting.description)))
+    for pattern, label in _HARD_BLOCKER_PATTERNS:
+        if pattern.search(text_for_blockers):
+            return label
     return None
 
 
@@ -296,10 +330,22 @@ def _parse_llm_fit(raw: str) -> FitResult | None:
     raw_score = data["score"]
     if isinstance(raw_score, bool) or not isinstance(raw_score, int | float):
         return None
+    reasons = _clean_list(data.get("reasons"))
+    red_flags = _clean_list(data.get("red_flags"))
+    if data.get("cs_related") is False:
+        if not any("not computer-science related" in f.lower() for f in red_flags):
+            red_flags = ("not computer-science related", *red_flags)
+        return FitResult(
+            score=0,
+            reasons=reasons,
+            red_flags=red_flags,
+            source="llm",
+            blocked_by="not computer-science related",
+        )
     return FitResult(
         score=_clamp_score(raw_score),
-        reasons=_clean_list(data.get("reasons")),
-        red_flags=_clean_list(data.get("red_flags")),
+        reasons=reasons,
+        red_flags=red_flags,
         source="llm",
     )
 
@@ -354,6 +400,7 @@ class FitChecker:
         allow_companies: Sequence[str] = (),
         block_companies: Sequence[str] = (),
         block_keywords: re.Pattern[str] | None = None,
+        skip_keywords: re.Pattern[str] | None = DEFAULT_SKIP_KEYWORDS,
         timeout: float = 60,
     ) -> None:
         self.llm = llm
@@ -363,6 +410,7 @@ class FitChecker:
         self.allow_companies = tuple(allow_companies)
         self.block_companies = tuple(block_companies)
         self.block_keywords = block_keywords
+        self.skip_keywords = skip_keywords
         self.timeout = timeout
 
     def evaluate(self, posting: PostingLike) -> FitResult:
@@ -371,6 +419,7 @@ class FitChecker:
             allow_companies=self.allow_companies,
             block_companies=self.block_companies,
             block_keywords=self.block_keywords,
+            skip_keywords=self.skip_keywords,
         )
         if blocked:
             return FitResult(

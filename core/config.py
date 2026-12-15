@@ -11,6 +11,16 @@ from dotenv import load_dotenv
 from core.errors import ConfigError
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+_YEAR_SEASON = re.compile(r"^\d{4}\s*,\s*[A-Za-z]+$")
+DEFAULT_SKIP_KEYWORDS_PATTERN = (
+    r"\b(?:sales|marketing|retail|merchandising|customer\s+service|account\s+executive"
+    r"|business\s+development|human\s+resources|recruiter|accounting|bookkeeping"
+    r"|electrical\s+engineer(?:ing)?|electronics\s+engineer(?:ing)?"
+    r"|mechanical\s+engineer(?:ing)?|aerospace\s+engineer(?:ing)?"
+    r"|civil\s+engineer(?:ing)?|chemical\s+engineer(?:ing)?"
+    r"|biomedical\s+engineer(?:ing)?|structural\s+engineer(?:ing)?|mechanical)\b"
+)
+DEFAULT_SKIP_KEYWORDS = re.compile(DEFAULT_SKIP_KEYWORDS_PATTERN, re.IGNORECASE)
 
 
 def _env_str(name: str, default: str = "") -> str:
@@ -71,6 +81,30 @@ def _env_csv(name: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _parse_terms(raw: str) -> tuple[str, ...]:
+    """Parse semicolon- or comma-separated terms, preserving 'YYYY, Season' labels."""
+    raw = raw.strip()
+    if not raw:
+        return ()
+    if ";" in raw:
+        return tuple(part.strip() for part in raw.split(";") if part.strip())
+    if _YEAR_SEASON.fullmatch(raw):
+        return (raw,)
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _env_skip_keywords() -> re.Pattern[str] | None:
+    raw = _env_str("COOP_SKIP_KEYWORDS")
+    if not raw:
+        return DEFAULT_SKIP_KEYWORDS
+    if raw.lower() in ("none", "off", "false"):
+        return None
+    try:
+        return re.compile(raw, re.IGNORECASE)
+    except re.error as exc:
+        raise ConfigError(f"COOP_SKIP_KEYWORDS is not a valid regular expression: {exc}") from exc
+
+
 def _https(name: str, url: str) -> str:
     if not url.startswith("https://"):
         raise ConfigError(f"{name} must be an https:// URL, got {url[:40]!r}.")
@@ -113,6 +147,12 @@ class CoopSettings:
     block_companies: tuple[str, ...] = ()
     block_keywords: re.Pattern[str] | None = None
     approval_timeout_min: float = 30.0
+    terms: tuple[str, ...] = ()
+    skip_keywords: re.Pattern[str] | None = DEFAULT_SKIP_KEYWORDS
+
+    @property
+    def active_terms(self) -> tuple[str, ...]:
+        return self.terms or ((self.term,) if self.term else ())
 
 
 def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
@@ -157,6 +197,14 @@ def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
     )
     resume_path = next((p for p in resume_candidates if p.is_file() and p.suffix == ".pdf"), None)
 
+    raw_terms = _env_str("COOP_TERMS")
+    if raw_terms:
+        terms = _parse_terms(raw_terms)
+        if not terms:
+            raise ConfigError("COOP_TERMS must contain at least one term.")
+    else:
+        terms = _parse_terms(_env_str("COOP_TERM", "2027, Winter")) or ("2027, Winter",)
+
     return CoopSettings(
         base_url=base_url,
         dashboard_url=dashboard_url,
@@ -174,7 +222,7 @@ def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
         selectors_path=_env_path("COOP_SELECTORS_PATH", BASE_DIR / "data" / "coop_selectors.json"),
         log_dir=_env_path("COOP_LOG_DIR", BASE_DIR / "logs" / "coop"),
         applied_log_path=_env_path("COOP_APPLIED_LOG", BASE_DIR / "data" / "coop_applied.json"),
-        term=_env_str("COOP_TERM", "2027, Winter"),
+        term=terms[0],
         faculty=_env_str("COOP_FACULTY", "Engineering"),
         program=_env_str("COOP_PROGRAM", "Computer Science"),
         hide_applied=_env_bool("COOP_HIDE_APPLIED", True),
@@ -192,6 +240,8 @@ def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
         block_companies=_env_csv("COOP_BLOCK_COMPANIES"),
         block_keywords=_env_optional_regex("COOP_BLOCK_KEYWORDS"),
         approval_timeout_min=approval_timeout_min,
+        terms=terms,
+        skip_keywords=_env_skip_keywords(),
     )
 
 

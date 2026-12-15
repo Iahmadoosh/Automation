@@ -36,13 +36,16 @@ def settle(page: Page, timeout_ms: int = 15000) -> None:
         pass
 
 
-def goto_with_backoff(page: Page, url: str) -> None:
+def goto_with_backoff(page: Page, url: str) -> int | None:
     """Navigate, retrying timeouts and 5xx responses with exponential backoff + jitter."""
+    status: int | None = None
 
     def navigate() -> None:
+        nonlocal status
         response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        if response is not None and response.status >= 500:
-            raise PlaywrightError(f"HTTP {response.status} from {url}")
+        status = response.status if response is not None else None
+        if status is not None and status >= 500:
+            raise PlaywrightError(f"HTTP {status} from {url}")
 
     with_backoff(
         navigate,
@@ -52,6 +55,7 @@ def goto_with_backoff(page: Page, url: str) -> None:
         ),
     )
     settle(page)
+    return status
 
 
 def click_and_follow(context: BrowserContext, page: Page, target: Locator, wait_ms: int = 3000) -> Page:

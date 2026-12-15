@@ -98,14 +98,19 @@ resumes). Start LM Studio's local server with your Qwen model loaded.
 3. IndEX login: sets **User Type = Student**, fills the username and password, and clicks
    **Login**. If the password is empty or a field isn't recognised, it waits for you to finish
    in the browser. A rejected login is never retried, to avoid locking your account.
-4. Filters: Term `2027, Winter`, Faculty `Engineering`, Program `Computer Science`,
-   **Hide Jobs Marked as Applied**, then **Filter**.
-5. Scrapes the job cards (title, organization, location, mobility, duration, programs) and
-   splits them into **Ottawa** and **everything else**.
-6. For each Ottawa listing it opens the posting and clicks through intermediary pages (Apply,
-   Continue to Application, employer redirect notice). It then fills the form: profile fields,
-   documents, Qwen free-text answers within their word/character limits, and Qwen multiple-choice
-   answers (it answers UNSURE when your resume doesn't establish the answer).
+4. Filters: for each configured term in `COOP_TERMS` (e.g. `2026, Fall; 2027, Winter; 2027, Summer`;
+   `COOP_TERM` still works as a single-term fallback), selects Term, Faculty `Engineering`, Program
+   `Computer Science`, **Hide Jobs Marked as Applied**, then clicks **Filter**. If a configured term
+   isn't in the IndEX dropdown yet, it prints the available options and continues with the others.
+5. Within each term, scrapes the job cards (title, organization, location, mobility, duration,
+   programs) and splits them into **Ottawa** and **everything else**. `--max` caps applications
+   across all terms combined.
+6. For each Ottawa listing it opens the posting (reporting unavailable, HTTP error, or block/CAPTCHA
+   pages as `error` with a screenshot instead of calling the LLM), runs fit scoring, and clicks
+   through intermediary pages (Apply, Continue to Application, employer redirect notice). It then
+   fills the form: profile fields, documents, Qwen free-text answers within their word/character
+   limits, and Qwen multiple-choice answers (it answers UNSURE when your resume doesn't establish
+   the answer).
 7. Prompts: *"Finished applying to all Ottawa listings. Would you like to expand your search to
    listings outside Ottawa? (y/n)"*, then prints a summary.
 
@@ -266,10 +271,15 @@ cleanly, and sends you a Telegram alert (`Login needed: run python coop.py login
 Run `python coop.py login` on your PC to sign in again and refresh the saved session.
 
 **Fit scoring & block lists:** Before filling any form, each posting is checked against
-`COOP_ALLOW_COMPANIES`, `COOP_BLOCK_COMPANIES`, and `COOP_BLOCK_KEYWORDS` in `.env`, then scored
-0–100 against your resume (`COOP_MIN_FIT`, default `60`). Low-fit postings are skipped before form
-filling (`skipped_low_fit`), and scores appear in both Telegram approval prompts and the evening
-summary.
+`COOP_ALLOW_COMPANIES`, `COOP_BLOCK_COMPANIES`, `COOP_BLOCK_KEYWORDS`, obvious non-CS title
+keywords (`COOP_SKIP_KEYWORDS`, with a built-in default skipping sales, marketing, retail,
+electrical/mechanical/aerospace engineering, etc. as `not computer-science related`), and hard
+blockers (security clearance, controlled goods, 5+ years experience). CS-related postings
+(software, web/mobile, AI/ML, data, cybersecurity, cloud, DevOps, IT/sysadmin, software QA) are
+scored 0–100 against your resume (`COOP_MIN_FIT`, default `60`). Low-fit postings are skipped before
+form filling (`skipped_low_fit`), while missing/blocked posting pages are recorded as `error` with
+a screenshot. The term and fit score appear in terminal logs, Telegram approval prompts, and the
+evening summary.
 
 Referral drafts are read from `logs/outreach/drafts-YYYYMMDD.json` (a list of objects with `name`,
 `company`, `profile_url` and `message`). The outreach tool that writes them is still to come, so

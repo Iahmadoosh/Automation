@@ -13,6 +13,7 @@ ENV_VARS = (
     "UOTTAWA_PASSWORD",
     "INDEX_USERNAME",
     "COOP_TERM",
+    "COOP_TERMS",
     "COOP_FACULTY",
     "COOP_PROGRAM",
     "COOP_MIN_DELAY",
@@ -25,6 +26,7 @@ ENV_VARS = (
     "COOP_ALLOW_COMPANIES",
     "COOP_BLOCK_COMPANIES",
     "COOP_BLOCK_KEYWORDS",
+    "COOP_SKIP_KEYWORDS",
     "APPROVAL_TIMEOUT_MIN",
 )
 
@@ -132,4 +134,29 @@ def test_fit_and_approval_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("APPROVAL_TIMEOUT_MIN", "30")
     monkeypatch.setenv("COOP_BLOCK_KEYWORDS", "[bad")
     with pytest.raises(ConfigError, match="COOP_BLOCK_KEYWORDS"):
+        load_coop_settings(env)
+
+
+def test_multi_term_and_skip_keywords_settings(tmp_path, monkeypatch):
+    env = write_env(
+        tmp_path,
+        "COOP_BASE_URL=https://coop.example\nCOOP_TERMS=2026, Fall; 2027, Winter; 2027, Summer\n",
+    )
+    settings = load_coop_settings(env)
+    assert settings.terms == ("2026, Fall", "2027, Winter", "2027, Summer")
+    assert settings.active_terms == ("2026, Fall", "2027, Winter", "2027, Summer")
+    assert settings.term == "2026, Fall"
+    assert settings.skip_keywords is not None and settings.skip_keywords.search("Sales Intern")
+
+    monkeypatch.delenv("COOP_TERMS", raising=False)
+    fallback = load_coop_settings(
+        write_env(tmp_path, "COOP_BASE_URL=https://coop.example\nCOOP_TERM=2026, Fall\n")
+    )
+    assert fallback.active_terms == ("2026, Fall",)
+
+    monkeypatch.setenv("COOP_SKIP_KEYWORDS", "off")
+    assert load_coop_settings(env).skip_keywords is None
+
+    monkeypatch.setenv("COOP_SKIP_KEYWORDS", "[bad")
+    with pytest.raises(ConfigError, match="COOP_SKIP_KEYWORDS"):
         load_coop_settings(env)

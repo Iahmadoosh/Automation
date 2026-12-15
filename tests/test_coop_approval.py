@@ -101,3 +101,10 @@ def test_required_field_is_never_offered_for_approval():
     decision = approver(fake)(result(manual=[ManualItem("GPA", "short factual field", True)]))
     assert not decision.approved and decision.needs_review and "GPA" in decision.reason
     assert fake.calls == []
+
+
+def test_approval_text_includes_term():
+    from adapters.coop_approval import approval_text
+
+    text = approval_text(result(term="2026, Fall"))
+    assert "Term: 2026, Fall" in text

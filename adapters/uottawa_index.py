@@ -289,7 +289,9 @@ class IndexNavigator:
 
     # ------------------------------------------------------------ filters + cards
 
-    def _select_filter(self, page: Page, name: str, label_regex: str, wanted: str) -> None:
+    def _try_select_filter(
+        self, page: Page, name: str, label_regex: str, wanted: str
+    ) -> tuple[bool, str, bool]:
         candidates = page.evaluate(FIND_SELECTS_JS, label_regex)
         candidates.sort(key=lambda c: not re.match(label_regex, c["label"], re.IGNORECASE))
         for cand in candidates:
@@ -301,18 +303,34 @@ class IndexNavigator:
                 print(f"  {name}: {', '.join(texts)}")
                 settle(page)  # cascading filters (faculty -> programs) may post back
                 self.throttle.pause(0.6)
-                return
-        shot = self.snapshot(page, f"filter-{name}")
+                return True, "", True
         seen = "; ".join(
-            f"{c['label'] or '?'}: " + ", ".join(o["text"] for o in c["options"][:8]) for c in candidates
+            f"{c['label'] or '?'}: " + ", ".join(o["text"] for o in c["options"][:15]) for c in candidates
         )
-        raise LayoutChangedError(
-            f"No '{wanted}' option in a {name} filter (candidates: {seen or 'none'}). Evidence: {shot}"
-        )
+        return False, seen, bool(candidates)
 
-    def apply_filters(self, board: Page) -> None:
-        print("Applying filters...")
-        self._select_filter(board, "Term", r"term|session|trimestre", self.settings.term)
+    def _select_filter(self, page: Page, name: str, label_regex: str, wanted: str) -> None:
+        matched, seen, _ = self._try_select_filter(page, name, label_regex, wanted)
+        if not matched:
+            shot = self.snapshot(page, f"filter-{name}")
+            raise LayoutChangedError(
+                f"No '{wanted}' option in a {name} filter (candidates: {seen or 'none'}). Evidence: {shot}"
+            )
+
+    def apply_filters(self, board: Page, term: str | None = None) -> bool:
+        wanted_term = term or self.settings.term
+        print(f"Applying filters (term: {wanted_term})...")
+        matched, seen, has_dropdown = self._try_select_filter(
+            board, "Term", r"term|session|trimestre", wanted_term
+        )
+        if not matched:
+            if not has_dropdown:
+                shot = self.snapshot(board, "filter-Term")
+                raise LayoutChangedError(
+                    f"No '{wanted_term}' option in a Term filter (candidates: none). Evidence: {shot}"
+                )
+            print(f"  Term '{wanted_term}' not found in IndEX dropdown (available: {seen}); skipping.")
+            return False
         self._select_filter(board, "Faculty", r"facult", self.settings.faculty)
         self._select_filter(board, "Program", r"program", self.settings.program)
 
@@ -357,6 +375,7 @@ class IndexNavigator:
         settle(board, timeout_ms=30000)
         self.check_session(board)
         self.throttle.pause()
+        return True
 
     def scrape_cards(self, board: Page) -> list[JobCard]:
         raw = board.evaluate(SCRAPE_CARDS_JS, list(CARD_LABELS))

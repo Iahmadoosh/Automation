@@ -28,6 +28,7 @@ from adapters.coop_parsing import (
     group_radios,
     map_posting,
     plan_field,
+    unreadable_posting_reason,
 )
 from adapters.coop_selectors import CoopSelectors
 from adapters.uottawa_index import IndexNavigator
@@ -189,6 +190,7 @@ class ApplicationResult:
     fit_score: int | None = None
     fit_source: str = ""
     approval: Approval | None = None
+    term: str = ""
 
     @classmethod
     def for_card(cls, group: str, card: JobCard, status: ApplicationStatus, **kwargs) -> "ApplicationResult":
@@ -260,6 +262,8 @@ class UOttawaCoopApplier:
         )
         self._board: Page | None = None
         self._board_url = ""
+        self._current_term = ""
+        self._last_http_status: int | None = None
         self._dialogs: list[str] = []
         self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
         # Never let a portal confirm() submit anything on our behalf.
@@ -285,10 +289,16 @@ class UOttawaCoopApplier:
         print(f"Job board ready: {board.url}")
         return board
 
-    def _open_filtered_board(self) -> None:
-        self._board = self.login()
-        self.navigator.apply_filters(self._board)
+    def _filter_board(self, term: str) -> bool:
+        self._current_term = term
+        if not self.navigator.apply_filters(self._board, term=term):
+            return False
         self._board_url = self._board.url
+        return True
+
+    def _open_filtered_board(self, term: str | None = None) -> bool:
+        self._board = self.login()
+        return self._filter_board(term or self._current_term or self.settings.term)
 
     def _restore_board(self) -> None:
         board = self._board
@@ -297,10 +307,10 @@ class UOttawaCoopApplier:
             settle(board)
             if not self.navigator.board_ready(board):
                 self.navigator.login_index(board)
-            self.navigator.apply_filters(board)
+            self.navigator.apply_filters(board, term=self._current_term or self.settings.term)
         except (PlaywrightError, LayoutChangedError) as exc:
             print(f"  Board restore failed ({str(exc).splitlines()[0]}); reopening from the dashboard.")
-            self._open_filtered_board()
+            self._open_filtered_board(self._current_term or self.settings.term)
 
     def _return_to_board(self, work: Page | None) -> None:
         keep = {id(self.page), id(self._board)}
@@ -312,13 +322,14 @@ class UOttawaCoopApplier:
 
     def _open_card(self, card: JobCard) -> Page:
         board = self._board
+        self._last_http_status = None
         # Re-scrape so data-coop-card tags are fresh even after the board re-rendered.
         current = next((c for c in self.navigator.scrape_cards(board) if c.key == card.key), None)
         if current is None:
             raise LayoutChangedError("Listing is no longer on the filtered board.")
         if canonical_href(current.href):
             work = self.context.new_page()
-            goto_with_backoff(work, urljoin(board.url, current.href))
+            self._last_http_status = goto_with_backoff(work, urljoin(board.url, current.href))
             settle(work)
         else:
             work = click_and_follow(self.context, board, board.locator(f'[data-coop-card="{current.idx}"]'))
@@ -591,16 +602,32 @@ class UOttawaCoopApplier:
         return True
 
     def _process_card(
-        self, group: str, card: JobCard, state: _RunState, *, dry_run: bool, auto_confirm: bool, preview: bool
+        self,
+        group: str,
+        card: JobCard,
+        state: _RunState,
+        *,
+        term: str = "",
+        dry_run: bool,
+        auto_confirm: bool,
+        preview: bool,
     ) -> ApplicationResult:
         if card.key in state.applied or card.legacy_key in state.applied:
-            return ApplicationResult.for_card(group, card, ApplicationStatus.ALREADY_APPLIED)
-        result = ApplicationResult.for_card(group, card, ApplicationStatus.DRY_RUN)
+            return ApplicationResult.for_card(group, card, ApplicationStatus.ALREADY_APPLIED, term=term)
+        result = ApplicationResult.for_card(group, card, ApplicationStatus.DRY_RUN, term=term)
         if _PDF_POSTING.search(card.href):
             return self._save_pdf_posting(card, result)
         work = None
         try:
             work = self._open_card(card)
+            unreadable = unreadable_posting_reason(
+                self._last_http_status, work.title(), work.inner_text("body")
+            )
+            if unreadable:
+                result.status = ApplicationStatus.ERROR
+                result.reason = f"couldn't open posting: {unreadable}"
+                result.screenshot = self.capture_failure(work, card.title)
+                return result
             posting = self.read_posting(work, card)
             result.job_id, result.deadline = posting.job_id, posting.deadline
             if not self._check_fit(posting, result):
@@ -620,22 +647,31 @@ class UOttawaCoopApplier:
             raise
         except (PlaywrightError, LayoutChangedError) as exc:
             result.status = ApplicationStatus.ERROR
-            result.reason = str(exc).splitlines()[0]
+            first_line = str(exc).splitlines()[0]
+            result.reason = (
+                f"couldn't open posting: {first_line}"
+                if work is None and isinstance(exc, PlaywrightError)
+                else first_line
+            )
             result.screenshot = self.capture_failure(work or self._board, card.title)
         finally:
             self._return_to_board(work)
         return result
 
-    def _process_group(self, group: str, cards: list[JobCard], state: _RunState, **mode) -> None:
-        print(f"\n=== {group}: {len(cards)} listing(s) ===")
+    def _process_group(
+        self, group: str, cards: list[JobCard], state: _RunState, *, term: str = "", **mode
+    ) -> None:
+        prefix = f"{term} | " if term else ""
+        print(f"\n=== {prefix}{group}: {len(cards)} listing(s) ===")
         for card in cards:
             if state.capped:
                 print(f"Reached the cap of {state.max_applications} applications for this run (--max).")
                 return
             print(
-                f"\n[{group}] {card.title} @ {card.organization or '?'} ({card.location or 'location n/a'})"
+                f"\n[{prefix}{group}] {card.title} @ {card.organization or '?'} "
+                f"({card.location or 'location n/a'})"
             )
-            result = self._process_card(group, card, state, **mode)
+            result = self._process_card(group, card, state, term=term, **mode)
             print(f"  -> {result.status.value}{': ' + result.reason if result.reason else ''}")
             self.results.append(result)
 
@@ -649,26 +685,38 @@ class UOttawaCoopApplier:
         preview: bool = False,
     ) -> list[ApplicationResult]:
         self.results = []
-        self._open_filtered_board()
-        cards = self.navigator.scrape_cards(self._board)
-        if not cards:
-            shot = self.capture_failure(self._board, "board-no-cards")
-            print(f"No job cards found on the filtered board. Evidence: {shot}")
-            return []
-        ottawa, elsewhere = group_by_location(cards, self.settings.local_regex)
-        print(f"\nFound {len(cards)} listing(s): {len(ottawa)} in Ottawa, {len(elsewhere)} elsewhere.")
-
+        self._board = self.login()
         state = _RunState(self._load_applied(), max_applications)
         mode = {"dry_run": dry_run, "auto_confirm": auto_confirm, "preview": preview}
-        self._process_group("Ottawa", ottawa, state, **mode)
+        wants_more: bool | None = {"yes": True, "no": False}.get(expand)
+        any_cards = False
 
-        if not elsewhere or state.capped:
-            return self.results
-        wants_more = {"yes": True, "no": False}.get(expand)
-        if wants_more is None:
-            wants_more = self.confirm(EXPAND_PROMPT)
-        if wants_more:
-            self._process_group("Outside Ottawa", elsewhere, state, **mode)
-        else:
-            print(f"Skipping {len(elsewhere)} listing(s) outside Ottawa.")
+        for term in self.settings.active_terms:
+            if state.capped:
+                break
+            if not self._filter_board(term):
+                continue
+            cards = self.navigator.scrape_cards(self._board)
+            if not cards:
+                print(f"No job cards found on the filtered board for term '{term}'.")
+                continue
+            any_cards = True
+            ottawa, elsewhere = group_by_location(cards, self.settings.local_regex)
+            print(
+                f"\n[{term}] Found {len(cards)} listing(s): {len(ottawa)} in Ottawa, "
+                f"{len(elsewhere)} elsewhere."
+            )
+            self._process_group("Ottawa", ottawa, state, term=term, **mode)
+            if not elsewhere or state.capped:
+                continue
+            if wants_more is None:
+                wants_more = self.confirm(EXPAND_PROMPT)
+            if wants_more:
+                self._process_group("Outside Ottawa", elsewhere, state, term=term, **mode)
+            else:
+                print(f"Skipping {len(elsewhere)} listing(s) outside Ottawa for {term}.")
+
+        if not any_cards and not self.results:
+            shot = self.capture_failure(self._board, "board-no-cards")
+            print(f"No job cards found on the filtered board. Evidence: {shot}")
         return self.results
