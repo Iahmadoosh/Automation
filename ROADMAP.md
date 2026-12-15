@@ -28,13 +28,14 @@ Telegram. The job-hunt tool is the first feature. Every later feature reuses the
 ## In progress
 - **`feat/cs-targeting` (owner: Claude, via T3):** searches all configured terms (`COOP_TERMS`), CS-only fit
   targeting, a separate "couldn't open posting" error, and the post-submit safety fixes. Pushed at
-  `f3d9f50`. Not yet merged to `main`.
+  merged to `main` as PR #4 (`9b8771a`).
 - **`feat/workday-prefill` (owner: Claude, via T3):** fixes for web-development titles and the link
-  error, plus Workday prefill with a one-tap approval. Not yet pushed.
+  error, plus Workday prefill with a one-tap approval. Pushed at `21ece18`, based on `main` at `9b8771a`.
+  Not yet merged. Sandbox checks pass (187 passed, 1 skipped). Live Workday selectors are unverified.
 
 ## Next, in order
 1. Review `feat/workday-prefill` against `AGENTS.md` and the rules above (owner: Gemini, review only).
-   Merge `feat/cs-targeting` and `feat/workday-prefill` to `main` after the owner approves the PR.
+   Merge `feat/workday-prefill` to `main` after the owner approves the PR.
 2. Test on the real portal: a preview, then a dry run on the owner's PC. Fix what breaks, one fix per PR.
 3. First supervised live submits, approving each one on Telegram, for about a week.
 4. Stage 2, the foundation (owner: Claude). One program with one settings file, a SQLite database as its
