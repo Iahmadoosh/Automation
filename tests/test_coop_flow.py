@@ -4,17 +4,23 @@ dashboard --(IndEX Jobs card, popup)--> IndEX login (User Type=Student) --> job 
 --> filters --> cards (Ottawa first) --> posting --> intermediary page --> application form
 """
 
+import argparse
+import json
 import re
 from dataclasses import replace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+import coop
+from adapters.coop_approval import TelegramApprover, auto_approve
 from adapters.coop_selectors import CoopSelectors
 from adapters.uottawa_coop import ApplicationStatus, UOttawaCoopApplier
 from core.config import CoopSettings
 from core.errors import IndexLoginError
+from core.notify import TelegramNotifier
 from engine.screening import ScreeningAnswerer
+from tests.fake_telegram import CHAT, TOKEN, FakeTelegram
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -196,6 +202,81 @@ def test_bad_password_fails_once_without_retry(portal):
     with pytest.raises(IndexLoginError):
         bot.run(dry_run=True, max_applications=1, expand="no")
     assert len(fake.logins) == 1
+
+
+class SilentLLM:
+    def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+        return ""
+
+
+def _alerting_run(bot, notifier) -> int:
+    args = argparse.Namespace(max=None, yes=False, expand="no")
+    return coop._run(bot, args, bot.settings, "live", notifier)
+
+
+def test_unattended_auto_approve_skips_uncertain_forms_and_submits_clean_ones(portal):
+    bot, fake = portal
+    bot.confirm = lambda _: pytest.fail("unattended runs must never prompt")
+    bot.answerer = ScreeningAnswerer(SilentLLM(), "resume", {})
+    bot.approver = auto_approve
+
+    uncertain = bot.run(dry_run=False, max_applications=10, expand="no")[0]
+    assert uncertain.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert "model returned no answer" in uncertain.reason and "model unsure" in uncertain.reason
+    assert uncertain.approval.by == "auto" and fake.submitted == []
+
+    bot.answerer = ScreeningAnswerer(FakeLLM(), "resume", {})
+    unscored = bot.run(dry_run=False, max_applications=10, expand="no")[0]
+    assert unscored.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW and unscored.reason == "no fit score"
+
+    def scored(result):  # stands in for the fit checker, which records the score before the form
+        result.fit_score = 90
+        return auto_approve(result)
+
+    bot.approver = scored
+    clean = bot.run(dry_run=False, max_applications=10, expand="no")[0]
+    assert clean.status is ApplicationStatus.SUBMITTED and clean.approval.approved
+    assert len(fake.submitted) == 1
+
+
+def test_phone_approval_end_to_end(portal):
+    bot, fake = portal
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    result = bot.run(dry_run=False, max_applications=10, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMITTED
+    assert result.approval.by == f"telegram:user{CHAT}"
+    assert any(d.endswith(".png") and "pre-submit" in d for d in telegram.documents)
+    assert "Software Developer Intern @ Acme" in telegram.texts()[0]
+    assert len(fake.submitted) == 1
+    json.dumps(result.to_dict())  # the run report can still write it
+
+
+def test_session_expired_alerts_phone_and_stops_cleanly(portal):
+    bot, fake = portal
+    bot.navigator.selectors = replace(bot.selectors, login_hosts=("exp.test",))  # dashboard looks like SSO
+    telegram = FakeTelegram()
+
+    assert _alerting_run(bot, TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get)) == 3
+    assert telegram.texts() == ["Login needed: run `python coop.py login` on your PC."]
+    assert fake.logins == [] and not (bot.settings.log_dir / "run.lock").exists()
+
+
+def test_crash_alerts_with_screenshot_and_reraises(portal):
+    bot, _ = portal
+    telegram = FakeTelegram()
+
+    def crash(**_):
+        bot.page.goto("https://exp.test/dashboard")
+        raise RuntimeError("boom pw-123")
+
+    bot.run = crash
+    with pytest.raises(RuntimeError):
+        _alerting_run(bot, TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+    assert telegram.texts() == ["Co-op run crashed: RuntimeError: boom ***"]
+    assert telegram.documents and telegram.documents[0].startswith("error-crash")
 
 
 def test_run_with_cvs_makes_one_tailored_cv_per_opened_posting(portal, tmp_path):

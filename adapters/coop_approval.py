@@ -1,0 +1,120 @@
+"""Submit approvals for unattended runs: a tap on your phone (Telegram buttons) or a strict auto policy.
+
+Both are UOttawaCoopApplier `approver` hooks: called with the filled-in ApplicationResult right
+before Submit, they return an Approval. Anything uncertain is refused, never guessed.
+"""
+
+import secrets
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from adapters.uottawa_coop import ApplicationResult, Approval, now_iso
+from core.errors import NotifyError
+from core.notify import TelegramNotifier
+
+POLL_S = 25  # long-poll length; Telegram allows up to 50
+
+
+def review_reasons(result: ApplicationResult) -> list[str]:
+    """Why the auto policy refuses this application; empty means it may be submitted.
+
+    An empty model answer is already a ManualItem ("model returned no answer"), and postings
+    under COOP_MIN_FIT are skipped before the form, so a missing score means fit was never checked.
+    """
+    reasons = [f"needs you: {m.label[:60]} ({m.note})" for m in result.manual]
+    if result.dialogs:
+        reasons.append(f"portal dialog dismissed: {result.dialogs[0][:80]}")
+    if result.fit_score is None:
+        reasons.append("no fit score")
+    return reasons
+
+
+def auto_approve(result: ApplicationResult) -> Approval:
+    reasons = review_reasons(result)
+    if reasons:
+        return Approval(False, "auto", now_iso(), "; ".join(reasons), needs_review=True)
+    return Approval(True, "auto", now_iso())
+
+
+def approval_text(result: ApplicationResult) -> str:
+    lines = [
+        "Submit this application?",
+        f"{result.title} @ {result.company or '?'}",
+        f"Location: {result.location or 'n/a'}",
+        f"Deadline: {result.deadline or 'n/a'}",
+    ]
+    if result.fit_score is not None:
+        lines.append(f"Fit: {result.fit_score}/100")
+    for question, answer in result.answers.items():
+        lines += ["", f"Q: {question[:120]}", f"A: {answer[:400]}{'...' if len(answer) > 400 else ''}"]
+    if result.manual:
+        lines += ["", "Left empty (optional):", *(f"- {m.label[:80]} ({m.note})" for m in result.manual)]
+    if result.dialogs:
+        lines += ["", f"Portal dialog dismissed: {result.dialogs[0][:120]}"]
+    return "\n".join(lines)
+
+
+class TelegramApprover:
+    """Sends the CV, the pre-submit screenshot and [Approve] [Skip] buttons, then waits for a tap.
+    No answer within the timeout, or any Telegram failure, means Skip."""
+
+    def __init__(
+        self,
+        notifier: TelegramNotifier,
+        timeout_min: float = 30,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.notifier = notifier
+        self.timeout_min = timeout_min
+        self.clock = clock
+
+    def __call__(self, result: ApplicationResult) -> Approval:
+        required = [m.label[:60] for m in result.manual if m.required]
+        if required:  # a headless browser can't be fixed from a phone
+            reason = f"required field(s) need you: {', '.join(required)}"
+            return Approval(False, "phone", now_iso(), reason, needs_review=True)
+        try:
+            return self._ask(result)
+        except NotifyError as exc:
+            print(f"  Phone approval failed ({exc}); skipping this application.")
+            return Approval(False, "phone", now_iso(), f"Telegram error, skipped: {exc}")
+
+    def _ask(self, result: ApplicationResult) -> Approval:
+        for path, caption in ((result.cv_path, "Tailored CV"), (result.screenshot, "Form before Submit")):
+            if path and Path(path).is_file():
+                self.notifier.send_document(Path(path), f"{caption}: {result.title}")
+        text = approval_text(result)
+        nonce = secrets.token_hex(4)  # ties presses to this request; stale buttons never match
+        message_id = self.notifier.send_buttons(
+            text, [("Approve", f"approve:{nonce}"), ("Skip", f"skip:{nonce}")]
+        )
+        print(f"  Waiting up to {self.timeout_min:g} min for your answer on Telegram...")
+        deadline = self.clock() + self.timeout_min * 60
+        while (left := deadline - self.clock()) > 0:
+            for press in self.notifier.poll_callbacks(int(min(POLL_S, left))):
+                action, _, tag = str(press.get("data", "")).partition(":")
+                if tag != nonce or action not in ("approve", "skip"):
+                    continue
+                sender = press.get("from") or {}
+                name = sender.get("username") or sender.get("first_name") or str(sender.get("id", "?"))
+                approved, at = action == "approve", now_iso()
+                self._tidy(
+                    self.notifier.answer_callback,
+                    str(press.get("id", "")),
+                    "Submitting" if approved else "Skipped",
+                )
+                verdict = "APPROVED" if approved else "SKIPPED"
+                self._tidy(self.notifier.edit_message, message_id, f"{verdict} by {name} at {at}\n\n{text}")
+                return Approval(approved, f"telegram:{name}", at, "" if approved else "skipped on phone")
+        reason = f"no answer on phone within {self.timeout_min:g} min"
+        self._tidy(self.notifier.edit_message, message_id, f"SKIPPED: {reason}\n\n{text}")
+        return Approval(False, "timeout", now_iso(), reason)
+
+    @staticmethod
+    def _tidy(call: Callable[..., None], *args: object) -> None:
+        """Cosmetic updates after the decision: a failure is logged and never changes the decision."""
+        try:
+            call(*args)
+        except NotifyError as exc:
+            print(f"  (Telegram message not updated: {exc})")
