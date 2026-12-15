@@ -2,6 +2,10 @@
 
 This repository is worked on jointly by **Claude Code** (primary architect, backend/systems logic, and final reviewer) and **Gemini / Antigravity** (UI/frontend specialist, parallel task runner, and secondary implementer). Both agents MUST follow every rule below without exception.
 
+**Before starting any work, read `ROADMAP.md`.** It states the goal, what is done, what is in progress
+and who owns it, and the queue. Don't start a task that isn't in the queue without asking the user, and
+update the roadmap's status when your task is finished.
+
 ---
 
 ## 1. Environment & Verification Commands
