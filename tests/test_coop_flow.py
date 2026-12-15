@@ -94,6 +94,8 @@ class Portal:
         self.submitted: list[str] = []
         self.logins: list[dict] = []
         self.filters: list[dict] = []
+        self.reject_submit = False  # portal re-shows the form with a validation error
+        self.form = FORM
 
     def handle(self, route) -> None:
         req = route.request
@@ -118,10 +120,12 @@ class Portal:
         if match := re.fullmatch(r"/job/(\d)/intro", url.path):
             return html(INTRO.format(next=f"/job/{match[1]}/apply"))
         if re.fullmatch(r"/job/\d/apply", url.path):
-            return html(FORM)
+            return html(self.form)
         if url.path.startswith("/IndEX/Home/DisplayPDF/"):
             return route.fulfill(body=b"%PDF-1.4 fake", content_type="application/pdf")
         if url.path == "/submitted":
+            if self.reject_submit:
+                return html(FORM.replace("<form", "<p>This field is required</p><form"))
             self.submitted.append(req.post_data or "")
             return html("<html><body>Application submitted</body></html>")
         return route.fulfill(status=404, body="missing")
@@ -148,10 +152,13 @@ def portal(tmp_path):
             max_applications=10, min_delay=0, max_delay=0, seconds_between_applications=0,
             headless=True, llm_endpoint="", llm_model="", llm_answer_timeout=1,
         )  # fmt: skip
+        prompts: list[str] = []
         bot = UOttawaCoopApplier(
             context, context.new_page(), settings, CoopSelectors(), {"first_name": "Jane"},
-            ScreeningAnswerer(FakeLLM(), "resume", {}), confirm=lambda _: True, interactive=False,
+            ScreeningAnswerer(FakeLLM(), "resume", {}), confirm=lambda q: prompts.append(q) or True,
+            interactive=False,
         )  # fmt: skip
+        bot.prompts = prompts
         yield bot, fake
         browser.close()
 
@@ -214,3 +221,46 @@ def test_run_with_cvs_makes_one_tailored_cv_per_opened_posting(portal, tmp_path)
     assert results["QA Intern"].cv_path  # made even though the posting has no form
     assert results["Policy Intern"].cv_path == ""  # PDF postings aren't opened
     assert len(list((tmp_path / "cvs").iterdir())) == 2
+
+
+def test_live_submit_kept_open_by_validation_is_error_and_not_recorded(portal):
+    bot, fake = portal
+    fake.reject_submit = True
+    results = bot.run(dry_run=False, max_applications=1, expand="no")
+
+    result = results[0]
+    assert result.title == "Software Developer Intern"
+    assert result.status is ApplicationStatus.ERROR
+    assert "still open" in result.reason
+    assert result.screenshot.endswith(".png")
+    assert bot._load_applied() == set()
+
+
+def test_live_submit_confirmed_by_page_is_recorded(portal):
+    bot, fake = portal
+    results = bot.run(dry_run=False, max_applications=1, expand="no")
+
+    assert results[0].status is ApplicationStatus.SUBMITTED
+    assert len(bot._load_applied()) == 1
+    assert not list(bot.settings.applied_log_path.parent.glob("*.tmp"))
+
+
+def test_auto_confirm_submits_complete_form_without_prompting(portal):
+    bot, fake = portal
+    results = bot.run(dry_run=False, max_applications=1, expand="no", auto_confirm=True)
+
+    assert results[0].status is ApplicationStatus.SUBMITTED
+    assert bot.prompts == []
+    assert len(fake.submitted) == 1
+
+
+def test_auto_confirm_still_prompts_when_required_field_unanswered(portal):
+    bot, fake = portal
+    fake.form = FORM.replace(
+        "<button",
+        '<label for="sin">Badge number (required)</label><input id="sin" name="sin" required><button',
+    )
+    results = bot.run(dry_run=False, max_applications=1, expand="no", auto_confirm=True)
+
+    assert any(item.required for item in results[0].manual)
+    assert len(bot.prompts) == 1 and "Submit" in bot.prompts[0]

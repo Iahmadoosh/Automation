@@ -66,3 +66,19 @@ def test_answerer_returns_empty_when_model_down():
     llm = FakeLLM("")
     assert ScreeningAnswerer(llm, "", {}, timeout=5).answer(JOB, ScreeningQuestion("q")) == ""
     assert llm.calls[0][2] == 5
+
+
+def test_clean_answer_strips_think_block():
+    raw = "<think>I should mention Java.</think>I enjoy building tools."
+    assert clean_answer(raw, ScreeningQuestion("q")) == "I enjoy building tools."
+
+
+def test_clean_answer_strips_think_block_before_word_limit():
+    raw = "<think>one two three four five six</think>I enjoy building tools."
+    assert clean_answer(raw, ScreeningQuestion("q", max_words=4)) == "I enjoy building tools."
+
+
+def test_parse_choice_prefers_option_text_over_leading_number():
+    options = ["Less than 1 year", "1-2 years", "3+ years"]
+    assert parse_choice("1-2 years", options) == 1
+    assert parse_choice("2", options) == 1

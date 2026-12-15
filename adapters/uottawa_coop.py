@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -482,6 +483,15 @@ class UOttawaCoopApplier:
         submit.click()
         settle(form_page)
         self.throttle.pause(2)
+        confirmed = re.search(
+            self.selectors.already_applied_regex, form_page.inner_text("body"), re.IGNORECASE
+        )
+        if not confirmed and form_page.locator(self.selectors.submit_button).first.is_visible():
+            # e.g. "This field is required" kept the form open: not applied, don't record it.
+            result.status = ApplicationStatus.ERROR
+            result.reason = "form still open after Submit (validation error?); check the screenshot"
+            result.screenshot = self._screenshot(form_page, posting, "submit-failed")
+            return result
         result.status = ApplicationStatus.SUBMITTED
         result.screenshot = self._screenshot(form_page, posting, "submitted")
         return result
@@ -497,7 +507,9 @@ class UOttawaCoopApplier:
     def _save_applied(self, applied: set[str]) -> None:
         path = self.settings.applied_log_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(sorted(applied), indent=2), encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(sorted(applied), indent=2), encoding="utf-8")
+        os.replace(tmp, path)  # atomic: a crash mid-write never leaves a truncated log
 
     def _save_pdf_posting(self, card: JobCard, result: ApplicationResult) -> ApplicationResult:
         """IndEX-hosted PDF postings carry their own instructions; save them for the human."""

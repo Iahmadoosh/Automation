@@ -11,10 +11,12 @@ from typing import Protocol
 
 import requests
 
-from engine.evaluator import JobEvaluator
+from core.config import CvSettings
+from core.errors import ConfigError
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
 
 class LLMClient(Protocol):
@@ -31,7 +33,7 @@ def strip_reasoning(text: str) -> str:
 def extract_json(text: str) -> dict | None:
     """First JSON object in a model reply, tolerating code fences and chatter around it."""
     text = strip_reasoning(text)
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.MULTILINE).strip()
+    text = _FENCE.sub("", text.strip()).strip()
     try:
         value = json.loads(text)
         return value if isinstance(value, dict) else None
@@ -69,12 +71,44 @@ def extract_json(text: str) -> dict | None:
 class LocalLLM:
     """LM Studio server on your PC. Returns "" (and prints why) when it isn't reachable."""
 
-    def __init__(self, endpoint: str, model: str) -> None:
+    def __init__(
+        self, endpoint: str, model: str, post: Callable[..., requests.Response] = requests.post
+    ) -> None:
         self.name = f"local:{model}"
-        self._client = JobEvaluator({}, None, endpoint, model)
+        self.endpoint = endpoint
+        self.model = model
+        self._post = post
 
     def query(self, system_prompt: str, user_input: str, timeout: float = 180) -> str:
-        return strip_reasoning(self._client.query(system_prompt, user_input, timeout=timeout))
+        payload = {"model": self.model, "system_prompt": system_prompt, "input": user_input}
+        try:
+            response = self._post(
+                self.endpoint, headers={"Content-Type": "application/json"}, json=payload, timeout=timeout
+            )
+            response.raise_for_status()
+            text = _response_text(response.json())
+        # Same breadth as the old evaluator's catch-all: any odd reply shape means "no answer".
+        except (requests.RequestException, ValueError, LookupError, TypeError, AttributeError) as exc:
+            print(f"[Local LLM] {type(exc).__name__}: {exc}")
+            return ""
+        return _FENCE.sub("", strip_reasoning(text)).strip()
+
+
+def _response_text(data: dict) -> str:
+    """Reply text from LM Studio's REST (output/content) or OpenAI-style (choices) responses."""
+    raw = data.get("output") or data.get("content")
+    if not raw and data.get("choices"):
+        choice = data["choices"][0]
+        raw = choice.get("message", {}).get("content") or choice.get("text")
+    if isinstance(raw, list):
+        return "".join(
+            item if isinstance(item, str) else item.get("text", "") or item.get("content", "")
+            for item in raw
+            if isinstance(item, str | dict)
+        )
+    if isinstance(raw, dict):
+        return raw.get("text", "") or raw.get("content", "")
+    return raw if isinstance(raw, str) else ""
 
 
 class GeminiLLM:
@@ -129,3 +163,14 @@ class GeminiLLM:
             print("[Gemini] Empty or blocked response.")
             return ""
         return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+
+
+def make_llm(settings: CvSettings, provider: str | None = None) -> LLMClient | None:
+    provider = provider or settings.provider
+    if provider == "gemini":
+        if not settings.gemini_api_key:
+            raise ConfigError("Set GEMINI_API_KEY in .env to use Gemini (free key at aistudio.google.com).")
+        return GeminiLLM(settings.gemini_api_key, settings.gemini_model)
+    if provider == "local":
+        return LocalLLM(settings.llm_endpoint, settings.writing_model)
+    return None

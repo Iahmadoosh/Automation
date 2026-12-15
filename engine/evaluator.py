@@ -1,73 +1,33 @@
-import json
-import re
 from pathlib import Path
-import requests
-from pypdf import PdfReader
+
+from engine.llm import LLMClient, extract_json
+from engine.resume import extract_text
+
 
 class JobEvaluator:
-    def __init__(self, profile_data: dict, resume_path: Path | None, endpoint: str = "http://localhost:1234/api/v1/chat",
-                 model: str = "qwen2.5-coder-7b-instruct"):
+    def __init__(self, profile_data: dict, resume_path: Path | None, llm: LLMClient, timeout: float = 30):
         self.profile_data = profile_data
-        self.endpoint = endpoint
-        self.model = model
-        self.headers = {"Content-Type": "application/json"}
+        self.llm = llm
+        self.timeout = timeout
         self.resume_text = self._extract_resume_text(resume_path)
 
     def _extract_resume_text(self, resume_path: Path | None) -> str:
         """Extracts text content from the PDF resume."""
         if resume_path is None:
-            return ""  # caller supplies resume text itself (e.g. coop.py)
+            return ""
         if not resume_path.exists():
             print(f"[Notice] Resume file not found at {resume_path}. Proceeding with profile data only.")
             return ""
         try:
-            reader = PdfReader(str(resume_path))
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            text = extract_text(resume_path)
             print(f"Loaded resume successfully ({len(text)} characters extracted).")
-            return text.strip()
+            return text
         except Exception as e:
             print(f"[Warning] Failed to read resume PDF: {e}")
             return ""
 
-    def _extract_text(self, res_data: dict) -> str:
-        raw = res_data.get("output") or res_data.get("content")
-        if not raw and "choices" in res_data:
-            choice = res_data["choices"][0]
-            raw = choice.get("message", {}).get("content") or choice.get("text")
-
-        if isinstance(raw, list):
-            parts = []
-            for item in raw:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    parts.append(item.get("text", "") or item.get("content", ""))
-            return "".join(parts)
-        elif isinstance(raw, str):
-            return raw
-        elif isinstance(raw, dict):
-            return raw.get("text", "") or raw.get("content", "")
-        return ""
-
-    def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
-        """Public entry point for other engines (e.g. screening-question answers)."""
-        return self._query_model(system_prompt, user_input, timeout)
-
-    def _query_model(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
-        payload = {
-            "model": self.model,
-            "system_prompt": system_prompt,
-            "input": user_input
-        }
-        try:
-            response = requests.post(self.endpoint, headers=self.headers, json=payload, timeout=timeout)
-            response.raise_for_status()
-            res_data = response.json()
-            output_text = self._extract_text(res_data)
-            return re.sub(r"^```(?:json)?\s*|\s*```$", "", output_text.strip(), flags=re.MULTILINE).strip()
-        except Exception as e:
-            print(f"[Evaluator Error]: {e}")
-            return ""
+    def _query_model(self, system_prompt: str, user_input: str) -> str:
+        return self.llm.query(system_prompt, user_input, timeout=self.timeout)
 
     def ask_setup_questions(self) -> str:
         system_prompt = (
@@ -110,13 +70,9 @@ Return ONLY this format:
   ]
 }}
 """
-        raw = self._query_model(system_prompt, user_input)
-        try:
-            parsed = json.loads(raw)
-            if "queries" in parsed and isinstance(parsed["queries"], list):
-                return parsed
-        except Exception:
-            pass
+        parsed = extract_json(self._query_model(system_prompt, user_input))
+        if parsed and isinstance(parsed.get("queries"), list):
+            return parsed
 
         job_code = "P" if "part" in commitment_type.lower() else ("F" if "full" in commitment_type.lower() else "")
         return {
@@ -158,8 +114,8 @@ Return ONLY this raw JSON format:
 }}
 """
         raw = self._query_model(system_prompt, user_input)
-        try:
-            return json.loads(raw)
-        except Exception as e:
-            print(f"[Evaluator JSON Error]: {e} | Raw: {raw}")
+        parsed = extract_json(raw)
+        if parsed is None:
+            print(f"[Evaluator JSON Error] Raw: {raw}")
             return {"match": False, "confidence": 0, "reason": "Failed to parse evaluation response."}
+        return parsed

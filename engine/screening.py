@@ -3,9 +3,9 @@
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 from adapters.coop_parsing import enforce_limits
+from engine.llm import LLMClient, strip_reasoning
 
 SYSTEM_PROMPT = (
     "You write answers to co-op job application questions on behalf of a 2nd-year Computer "
@@ -18,10 +18,6 @@ SYSTEM_PROMPT = (
 )
 
 _PREAMBLE = re.compile(r"^(sure|certainly|here(?:'s| is) (?:my|an|the) answer)[^\n]*:\s*", re.IGNORECASE)
-
-
-class LLMClient(Protocol):
-    def query(self, system_prompt: str, user_input: str, timeout: float = ...) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -95,7 +91,7 @@ Answer the question directly, connecting the candidate's real experience to this
 
 
 def clean_answer(raw: str, question: ScreeningQuestion) -> str:
-    text = _PREAMBLE.sub("", raw.strip())
+    text = _PREAMBLE.sub("", strip_reasoning(raw))
     text = re.sub(r"^#+\s.*\n", "", text)
     text = text.replace("**", "").strip().strip('"').strip()
     return enforce_limits(text, question.max_words, question.max_chars)
@@ -136,12 +132,14 @@ def parse_choice(raw: str, options: Sequence[str]) -> int | None:
     text = raw.strip()
     if not text or "unsure" in text.lower():
         return None
+    lowered = text.lower().strip(" .")
+    exact = [i for i, opt in enumerate(options) if opt.lower().strip(" .") == lowered]
+    if len(exact) == 1:
+        return exact[0]
     number = re.match(r"^\D{0,10}?(\d+)", text)
     if number and 1 <= int(number.group(1)) <= len(options):
         return int(number.group(1)) - 1
-    lowered = text.lower().strip(" .")
-    exact = [i for i, opt in enumerate(options) if opt.lower().strip() == lowered]
-    return exact[0] if len(exact) == 1 else None
+    return None
 
 
 class ScreeningAnswerer:

@@ -1,6 +1,6 @@
 import requests
 
-from engine.llm import GeminiLLM, extract_json, strip_reasoning
+from engine.llm import GeminiLLM, LocalLLM, extract_json, strip_reasoning
 
 KEY = "AIza-secret"
 
@@ -12,6 +12,10 @@ class Resp:
 
     def json(self):
         return self._body
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
 
 
 class Post:
@@ -66,3 +70,31 @@ def test_extract_json_variants():
 
 def test_strip_reasoning():
     assert strip_reasoning("<think>\nplan\n</think>\nAnswer") == "Answer"
+
+
+def test_local_llm_posts_lm_studio_payload_and_strips_reasoning():
+    post = Post(Resp(200, {"output": [{"type": "message", "content": "<think>hmm</think>Hello"}]}))
+    reply = LocalLLM("http://lm/api/v1/chat", "qwen", post=post).query("sys", "user", timeout=5)
+    assert reply == "Hello"
+    url, _, body = post.calls[0]
+    assert url == "http://lm/api/v1/chat"
+    assert body == {"model": "qwen", "system_prompt": "sys", "input": "user"}
+
+
+def test_local_llm_returns_empty_when_unreachable(capsys):
+    down = Post(exc=requests.ConnectionError("refused"))
+    assert LocalLLM("http://lm", "qwen", post=down).query("s", "u") == ""
+    assert "refused" in capsys.readouterr().out
+
+
+def test_job_evaluator_uses_injected_llm_client():
+    from engine.evaluator import JobEvaluator
+
+    class Fake:
+        name = "fake"
+
+        def query(self, system_prompt, user_input, timeout=30):
+            return '```json\n{"match": true, "confidence": 80, "reason": "fits"}\n```'
+
+    result = JobEvaluator({}, None, Fake()).evaluate("Dev", "Acme", "Python", "dev", "Any")
+    assert result == {"match": True, "confidence": 80, "reason": "fits"}

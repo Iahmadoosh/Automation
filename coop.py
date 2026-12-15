@@ -35,9 +35,8 @@ from core.errors import (
 )
 from core.notify import load_notifier
 from core.summary import build_summary, format_messages
-from cv import make_llm
 from engine.cv import CvMaker, load_master
-from engine.evaluator import JobEvaluator
+from engine.llm import LocalLLM, make_llm
 from engine.resume import load_resume
 from engine.screening import ScreeningAnswerer
 
@@ -196,8 +195,8 @@ def main(argv: list[str] | None = None) -> int:
         print("=" * 60)
 
     resume = load_resume(settings.resume_candidates)  # parsed once, cached for every answer
-    evaluator = JobEvaluator(profile, None, settings.llm_endpoint, settings.llm_model)
-    answerer = ScreeningAnswerer(evaluator, resume.for_prompt(), profile, settings.llm_answer_timeout)
+    llm = LocalLLM(settings.llm_endpoint, settings.llm_model)
+    answerer = ScreeningAnswerer(llm, resume.for_prompt(), profile, settings.llm_answer_timeout)
 
     with sync_playwright() as p:
         headless = settings.headless and args.command == "run"

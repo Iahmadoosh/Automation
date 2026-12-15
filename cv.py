@@ -14,21 +14,10 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 from adapters.cv_pdf import make_pdf_renderer
-from core.config import CV_PROVIDERS, CvSettings, load_cv_settings
+from core.config import CV_PROVIDERS, load_cv_settings
 from core.errors import ConfigError
 from engine.cv import CvMaker, CvOutput, JobPosting, load_master
-from engine.llm import GeminiLLM, LLMClient, LocalLLM
-
-
-def make_llm(settings: CvSettings, provider: str | None = None) -> LLMClient | None:
-    provider = provider or settings.provider
-    if provider == "gemini":
-        if not settings.gemini_api_key:
-            raise ConfigError("Set GEMINI_API_KEY in .env to use Gemini (free key at aistudio.google.com).")
-        return GeminiLLM(settings.gemini_api_key, settings.gemini_model)
-    if provider == "local":
-        return LocalLLM(settings.llm_endpoint, settings.writing_model)
-    return None
+from engine.llm import make_llm
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

@@ -3,6 +3,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 from adapters.linkedin import LinkedInAdapter
 from engine.evaluator import JobEvaluator
+from engine.llm import LocalLLM
 
 BASE_DIR = Path(__file__).resolve().parent
 PROFILE_PATH = BASE_DIR / "data" / "profile.json"
@@ -18,7 +19,8 @@ def main():
         profile_data = json.load(f)
 
     # Evaluator now loads your resume PDF directly from assets/
-    evaluator = JobEvaluator(profile_data, RESUME_PATH)
+    llm = LocalLLM("http://localhost:1234/api/v1/chat", "qwen2.5-coder-7b-instruct")
+    evaluator = JobEvaluator(profile_data, RESUME_PATH, llm)
 
     print("\n" + "=" * 55)
     greeting = evaluator.ask_setup_questions()
