@@ -54,6 +54,23 @@ def _env_regex(name: str, default: str) -> re.Pattern[str]:
         raise ConfigError(f"{name} is not a valid regular expression: {exc}") from exc
 
 
+def _env_optional_regex(name: str) -> re.Pattern[str] | None:
+    raw = _env_str(name)
+    if not raw:
+        return None
+    try:
+        return re.compile(raw, re.IGNORECASE)
+    except re.error as exc:
+        raise ConfigError(f"{name} is not a valid regular expression: {exc}") from exc
+
+
+def _env_csv(name: str) -> tuple[str, ...]:
+    raw = _env_str(name)
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 def _https(name: str, url: str) -> str:
     if not url.startswith("https://"):
         raise ConfigError(f"{name} must be an https:// URL, got {url[:40]!r}.")
@@ -91,6 +108,11 @@ class CoopSettings:
     llm_endpoint: str
     llm_model: str
     llm_answer_timeout: float
+    min_fit: int = 60
+    allow_companies: tuple[str, ...] = ()
+    block_companies: tuple[str, ...] = ()
+    block_keywords: re.Pattern[str] | None = None
+    approval_timeout_min: float = 30.0
 
 
 def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
@@ -110,6 +132,14 @@ def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
     max_delay = _env_number("COOP_MAX_DELAY", 2.5)
     if min_delay < 0 or max_delay < min_delay:
         raise ConfigError("Require 0 <= COOP_MIN_DELAY <= COOP_MAX_DELAY.")
+
+    min_fit = int(_env_number("COOP_MIN_FIT", 60, int))
+    if not 0 <= min_fit <= 100:
+        raise ConfigError("COOP_MIN_FIT must be between 0 and 100.")
+
+    approval_timeout_min = _env_number("APPROVAL_TIMEOUT_MIN", 30.0)
+    if approval_timeout_min <= 0:
+        raise ConfigError("APPROVAL_TIMEOUT_MIN must be greater than 0.")
 
     resume_override = _env_path("COOP_RESUME_PATH", None)
     resume_candidates = tuple(
@@ -157,6 +187,11 @@ def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
         llm_endpoint=_env_str("LLM_ENDPOINT", "http://localhost:1234/api/v1/chat"),
         llm_model=_env_str("LLM_MODEL", "qwen2.5-coder-7b-instruct"),
         llm_answer_timeout=_env_number("LLM_ANSWER_TIMEOUT", 120),
+        min_fit=min_fit,
+        allow_companies=_env_csv("COOP_ALLOW_COMPANIES"),
+        block_companies=_env_csv("COOP_BLOCK_COMPANIES"),
+        block_keywords=_env_optional_regex("COOP_BLOCK_KEYWORDS"),
+        approval_timeout_min=approval_timeout_min,
     )
 
 

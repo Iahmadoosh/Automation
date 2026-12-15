@@ -21,6 +21,11 @@ ENV_VARS = (
     "GEMINI_API_KEY",
     "LLM_MODEL",
     "LLM_WRITING_MODEL",
+    "COOP_MIN_FIT",
+    "COOP_ALLOW_COMPANIES",
+    "COOP_BLOCK_COMPANIES",
+    "COOP_BLOCK_KEYWORDS",
+    "APPROVAL_TIMEOUT_MIN",
 )
 
 
@@ -96,3 +101,35 @@ def test_cv_settings_defaults_and_validation(tmp_path):
         load_cv_settings(write_env(tmp_path, "CV_PROVIDER=gemini\n"))
     with pytest.raises(ConfigError, match="CV_PROVIDER"):
         load_cv_settings(write_env(tmp_path, "CV_PROVIDER=openai\n"))
+
+
+def test_fit_and_approval_settings(tmp_path, monkeypatch):
+    env = write_env(
+        tmp_path,
+        "COOP_BASE_URL=https://coop.example\n"
+        "COOP_MIN_FIT=75\n"
+        "COOP_ALLOW_COMPANIES=Shopify, Ciena\n"
+        "COOP_BLOCK_COMPANIES=BadCorp, SpamCo\n"
+        "COOP_BLOCK_KEYWORDS=unpaid|wordpress\n"
+        "APPROVAL_TIMEOUT_MIN=45\n",
+    )
+    settings = load_coop_settings(env)
+    assert settings.min_fit == 75
+    assert settings.allow_companies == ("Shopify", "Ciena")
+    assert settings.block_companies == ("BadCorp", "SpamCo")
+    assert settings.block_keywords is not None and settings.block_keywords.search("WordPress dev")
+    assert settings.approval_timeout_min == 45.0
+
+    monkeypatch.setenv("COOP_MIN_FIT", "120")
+    with pytest.raises(ConfigError, match="COOP_MIN_FIT"):
+        load_coop_settings(env)
+
+    monkeypatch.setenv("COOP_MIN_FIT", "60")
+    monkeypatch.setenv("APPROVAL_TIMEOUT_MIN", "0")
+    with pytest.raises(ConfigError, match="APPROVAL_TIMEOUT_MIN"):
+        load_coop_settings(env)
+
+    monkeypatch.setenv("APPROVAL_TIMEOUT_MIN", "30")
+    monkeypatch.setenv("COOP_BLOCK_KEYWORDS", "[bad")
+    with pytest.raises(ConfigError, match="COOP_BLOCK_KEYWORDS"):
+        load_coop_settings(env)
