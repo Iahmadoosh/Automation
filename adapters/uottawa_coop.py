@@ -101,6 +101,16 @@ ENUMERATE_FIELDS_JS = r"""
     }
     return '';
   };
+  const sectionHeading = el => {
+    for (let node = el; node && node !== root; node = node.parentElement) {
+      let sib = node.previousElementSibling;
+      for (let n = 0; sib && n < 3; n++, sib = sib.previousElementSibling) {
+        const t = clean(sib.innerText);
+        if (t && t.length < 60) return t;
+      }
+    }
+    return '';
+  };
   const out = [];
   let idx = 0;
   for (const el of root.querySelectorAll('input, textarea, select')) {
@@ -119,6 +129,7 @@ ENUMERATE_FIELDS_JS = r"""
       if (head) label = head.innerText;
     }
     if (!label) label = el.getAttribute('placeholder') || '';
+    if (type === 'file') label = clean(`${sectionHeading(el)} ${label}`);
     label = clean(label);
     el.setAttribute('data-coop-idx', String(idx));
     out.push({
@@ -433,10 +444,16 @@ class UOttawaCoopApplier:
         result.answers[group.question] = options[choice]
         self.throttle.pause()
 
+    def _documents_for(self, result: ApplicationResult) -> DocumentPrefs:
+        if result.cv_path and Path(result.cv_path).is_file() and result.cv_path.lower().endswith(".pdf"):
+            return replace(self.documents, resume_path=Path(result.cv_path))
+        return self.documents
+
     def _fill_current_step(
         self, page: Page, job: JobContext, result: ApplicationResult, handled: set
     ) -> None:
         # Re-enumerate after each pass: selects/uploads can reveal dependent fields.
+        docs = self._documents_for(result)
         for _ in range(MAX_FILL_PASSES):
             fields = self._fields(page)
             pending = [f for f in fields if f.key not in handled]
@@ -444,7 +461,7 @@ class UOttawaCoopApplier:
                 return
             for form_field in pending:
                 handled.add(form_field.key)
-                self._execute(page, plan_field(form_field, self.profile, self.documents), job, result)
+                self._execute(page, plan_field(form_field, self.profile, docs), job, result)
             for group in group_radios(pending):
                 self._answer_radio(page, group, job, result)
 
