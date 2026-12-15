@@ -52,8 +52,11 @@ PDF_CARD = CARD.replace("/job/{id}", "/IndEX/Home/DisplayPDF/{id}").format(
 )
 
 
-def board(filtered: bool) -> str:
-    cards = "".join(CARD.format(**c) for c in CARDS) + PDF_CARD if filtered else "<p>Use the filters.</p>"
+def board(filtered: bool, cards_html: str | None = None) -> str:
+    if cards_html is not None:
+        cards = cards_html
+    else:
+        cards = "".join(CARD.format(**c) for c in CARDS) + PDF_CARD if filtered else "<p>Use the filters.</p>"
     return f"""<html><body><aside><h3>Filter By</h3><form method="get" action="/board">
       <label for="term">Term</label><select id="term" name="Term" multiple>
         <option value="f26">2026, Fall</option><option value="w27">2027, Winter</option></select>
@@ -102,7 +105,10 @@ class Portal:
         self.logins: list[dict] = []
         self.filters: list[dict] = []
         self.reject_submit = False  # portal re-shows the form with a validation error
+        self.after_submit = "<html><body>Application submitted</body></html>"
         self.form = FORM
+        self.cards_by_term: dict[str, list[dict]] | None = None
+        self.posting_overrides: dict[int, tuple[int, str]] = {}
 
     def handle(self, route) -> None:
         req = route.request
@@ -120,13 +126,28 @@ class Portal:
         if url.path == "/board":
             query = parse_qs(url.query)
             self.filters.append(query)
+            if self.cards_by_term is not None:
+                base_ok = (
+                    query.get("Faculty") == ["eng"]
+                    and query.get("Program") == ["csi"]
+                    and query.get("hide") == ["on"]
+                )
+                term_code = (query.get("Term") or [""])[0]
+                if base_ok and term_code in self.cards_by_term:
+                    rendered = "".join(CARD.format(**c) for c in self.cards_by_term[term_code])
+                    return html(board(True, cards_html=rendered))
+                return html(board(False))
             want = {"Term": ["w27"], "Faculty": ["eng"], "Program": ["csi"], "hide": ["on"]}
             return html(board(all(query.get(k) == v for k, v in want.items())))
-        if match := re.fullmatch(r"/job/(\d)", url.path):
-            return html(posting(int(match[1]), with_apply=match[1] != "2"))
-        if match := re.fullmatch(r"/job/(\d)/intro", url.path):
+        if match := re.fullmatch(r"/job/(\d+)", url.path):
+            job_id = int(match[1])
+            if job_id in self.posting_overrides:
+                status, body = self.posting_overrides[job_id]
+                return route.fulfill(status=status, body=body, content_type="text/html")
+            return html(posting(job_id, with_apply=match[1] != "2"))
+        if match := re.fullmatch(r"/job/(\d+)/intro", url.path):
             return html(INTRO.format(next=f"/job/{match[1]}/apply"))
-        if re.fullmatch(r"/job/\d/apply", url.path):
+        if re.fullmatch(r"/job/\d+/apply", url.path):
             return html(self.form)
         if url.path.startswith("/IndEX/Home/DisplayPDF/"):
             return route.fulfill(body=b"%PDF-1.4 fake", content_type="application/pdf")
@@ -134,7 +155,11 @@ class Portal:
             if self.reject_submit:
                 return html(FORM.replace("<form", "<p>This field is required</p><form"))
             self.submitted.append(req.post_data or "")
-            return html("<html><body>Application submitted</body></html>")
+            if self.after_submit == "sso":
+                return route.fulfill(
+                    status=302, headers={"Location": "https://login.microsoftonline.com/oauth2"}
+                )
+            return html(self.after_submit)
         return route.fulfill(status=404, body="missing")
 
 
@@ -396,3 +421,136 @@ def test_fit_checker_populates_score_for_phone_approval_and_auto_approve(portal)
     assert auto_result.status is ApplicationStatus.SUBMITTED
     assert auto_result.fit_score == 88 and auto_result.approval.by == "auto"
     assert len(fake.submitted) == 2
+
+
+def test_multi_term_scrapes_both_terms_shares_cap_and_skips_missing_term(portal, capsys):
+    bot, fake = portal
+    fake.cards_by_term = {
+        "f26": [
+            {"id": 10, "title": "Fall Backend Intern", "org": "Alpha", "loc": "Ottawa, ON"},
+            {"id": 11, "title": "Fall Data Intern", "org": "Beta", "loc": "Ottawa, ON"},
+        ],
+        "w27": [
+            {"id": 20, "title": "Winter Security Intern", "org": "Gamma", "loc": "Ottawa, ON"},
+            {"id": 21, "title": "Winter Cloud Intern", "org": "Delta", "loc": "Ottawa, ON"},
+        ],
+    }
+    bot.settings = replace(bot.settings, terms=("2026, Fall", "2028, Spring", "2027, Winter"))
+
+    results = bot.run(dry_run=False, max_applications=3, expand="no")
+    out = capsys.readouterr().out
+
+    assert "2028, Spring" in out and "2026, Fall" in out and "2027, Winter" in out
+    assert [(r.term, r.title, r.status) for r in results] == [
+        ("2026, Fall", "Fall Backend Intern", ApplicationStatus.SUBMITTED),
+        ("2026, Fall", "Fall Data Intern", ApplicationStatus.SUBMITTED),
+        ("2027, Winter", "Winter Security Intern", ApplicationStatus.SUBMITTED),
+    ]
+    assert len(fake.submitted) == 3
+
+
+def test_unreadable_posting_pages_error_without_calling_llm(portal):
+    class SpyLLM:
+        name = "spy"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def query(self, system_prompt: str, user_input: str, timeout: float = 60) -> str:
+            self.calls += 1
+            raise AssertionError("LLM must never be called for unreadable posting pages")
+
+    bot, fake = portal
+    fake.cards_by_term = {
+        "w27": [
+            {"id": 30, "title": "Gone Intern", "org": "Acme", "loc": "Ottawa, ON"},
+            {"id": 31, "title": "Blocked Intern", "org": "ShieldCo", "loc": "Ottawa, ON"},
+        ]
+    }
+    fake.posting_overrides = {
+        30: (200, "<html><body><h1>Posting</h1><p>This posting is not available.</p></body></html>"),
+        31: (
+            200,
+            "<html><head><title>Just a moment...</title></head>"
+            "<body><p>Checking your browser before accessing. Complete the CAPTCHA.</p></body></html>",
+        ),
+    }
+    spy = SpyLLM()
+    bot.fit_checker = FitChecker(spy, "Python student", {"skills": ["Python"]}, min_fit=60)
+    bot.answerer = ScreeningAnswerer(spy, "Python student", {})
+
+    results = {r.title: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    for title in ("Gone Intern", "Blocked Intern"):
+        res = results[title]
+        assert res.status is ApplicationStatus.ERROR
+        assert res.reason.startswith("couldn't open posting:")
+        assert res.screenshot.endswith(".png")
+    assert "not available" in results["Gone Intern"].reason
+    assert "CAPTCHA" in results["Blocked Intern"].reason
+    assert spy.calls == 0
+
+
+def test_sign_in_redirect_after_submit_is_unconfirmed_and_not_recorded(portal):
+    bot, fake = portal
+    fake.after_submit = "sso"
+    bot.context.route("https://login.microsoftonline.com/**", lambda r: r.fulfill(body="Sign in"))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMIT_UNCONFIRMED
+    assert result.reason == "session expired after Submit"
+    assert result.screenshot.endswith(".png")
+    assert bot._load_applied() == set()
+
+
+def test_page_without_confirmation_text_is_unconfirmed_and_not_recorded(portal):
+    bot, fake = portal
+    fake.after_submit = "<html><body><p>Loading your dashboard</p></body></html>"
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMIT_UNCONFIRMED
+    assert result.reason == "no confirmation text on the page after Submit"
+    assert bot._load_applied() == set()
+
+
+def test_confirmation_page_is_submitted_and_recorded(portal):
+    bot, fake = portal
+    fake.after_submit = "<html><body><h2>Thank you! Your application was received.</h2></body></html>"
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMITTED
+    assert len(bot._load_applied()) == 1
+
+
+def test_on_progress_is_called_once_per_listing(portal):
+    bot, _ = portal
+    calls: list[int] = []
+    bot.on_progress = lambda: calls.append(1)
+
+    results = bot.run(dry_run=True, max_applications=10, expand="yes")
+
+    assert len(calls) == len(results) == 4
+
+
+def test_unattended_phone_approval_shows_fit_reasons_and_threshold(portal):
+    class FitLLM:
+        name = "fake-fit"
+
+        def query(self, system_prompt: str, user_input: str, timeout: float = 60) -> str:
+            return '{"score": 72, "reasons": ["Matched: Python, SQL"], "red_flags": ["Needs a car"]}'
+
+    bot, fake = portal
+    bot.confirm = lambda _: pytest.fail("unattended runs must never prompt")
+    bot.fit_checker = FitChecker(FitLLM(), "Python student", {"skills": ["Python"]}, min_fit=60)
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    text = telegram.texts()[0]
+    assert "Fit: 72/100 (llm, minimum 60)" in text
+    assert "+ Matched: Python, SQL" in text and "! Needs a car" in text
+    assert "Location: Ottawa, ON" in text and "Deadline:" in text
+    assert result.status is ApplicationStatus.SUBMITTED and len(fake.submitted) == 1

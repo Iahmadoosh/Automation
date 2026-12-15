@@ -54,6 +54,55 @@ _TRANSCRIPT = re.compile(r"transcript|relevé\s*de\s*notes", re.IGNORECASE)
 _COVER_LETTER = re.compile(r"cover\s*letter|lettre\s*de\s*présentation", re.IGNORECASE)
 _PLACEHOLDER = re.compile(r"^\s*$|^-+|select|choose|choisir|sélectionner", re.IGNORECASE)
 _TEXT_TYPES = frozenset({"text", "textarea", "email", "tel", "url", "number", "search"})
+_BLOCK_PAGE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:just a moment|checking your browser|verify you are human|captcha"
+            r"|attention required!?\s*\|\s*cloudflare|cf-browser-verification)\b",
+            re.IGNORECASE,
+        ),
+        "blocked by CAPTCHA / bot check",
+    ),
+    (
+        re.compile(
+            r"\b(?:access denied|403 forbidden|you do not have permission|permission denied)\b",
+            re.IGNORECASE,
+        ),
+        "access denied",
+    ),
+)
+_UNAVAILABLE_HEADING = re.compile(
+    r"\b(?:404\b|page not found|posting not found|job not found|not available|no longer available"
+    r"|posting unavailable|job unavailable)\b",
+    re.IGNORECASE,
+)
+_UNAVAILABLE_EXPLICIT = re.compile(
+    r"\b(?:404 not found|page not found|posting (?:is )?(?:not found|not available|no longer available"
+    r"|unavailable|removed)|job (?:is )?(?:not found|not available|no longer available|unavailable)"
+    r"|this (?:job|posting|listing|position|page) is (?:not available|no longer available|unavailable)"
+    r"|no longer available)\b",
+    re.IGNORECASE,
+)
+_UNAVAILABLE_SHORT = re.compile(r"\bnot available\b", re.IGNORECASE)
+
+
+def unreadable_posting_reason(http_status: int | None, title: str, text: str) -> str | None:
+    """Short reason when a posting page is missing, unavailable, or blocked; None if readable."""
+    if http_status is not None and http_status >= 400:
+        return f"HTTP {http_status}"
+    clean_title = (title or "").strip()
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return "empty page"
+    sample = f"{clean_title}\n{clean_text[:1500]}"
+    for pattern, label in _BLOCK_PAGE_PATTERNS:
+        if pattern.search(sample):
+            return label
+    if _UNAVAILABLE_HEADING.search(clean_title) or _UNAVAILABLE_EXPLICIT.search(clean_text[:1500]):
+        return "posting not available"
+    if len(clean_text) < 600 and _UNAVAILABLE_SHORT.search(clean_text):
+        return "posting not available"
+    return None
 
 
 @dataclass(frozen=True)

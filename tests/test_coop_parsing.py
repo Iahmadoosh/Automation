@@ -17,6 +17,7 @@ from adapters.coop_parsing import (
     parse_card,
     parse_limits,
     plan_field,
+    unreadable_posting_reason,
 )
 
 NO_DOCS = DocumentPrefs(None, None, "", "")
@@ -274,3 +275,18 @@ def test_group_radios_uses_group_label_and_tracks_answered():
     assert [g.name for g in groups] == ["q1", "q2"]
     assert groups[0].question == "Are you eligible to work in Canada?" and not groups[0].answered
     assert groups[1].question == "q2" and groups[1].answered
+
+
+def test_unreadable_posting_reason():
+    assert unreadable_posting_reason(404, "Not Found", "missing") == "HTTP 404"
+    assert unreadable_posting_reason(200, "Posting", "") == "empty page"
+    assert unreadable_posting_reason(200, "Error", "This job is not available.") == "posting not available"
+    assert (
+        unreadable_posting_reason(200, "Just a moment...", "Checking your browser before accessing")
+        == "blocked by CAPTCHA / bot check"
+    )
+    assert unreadable_posting_reason(200, "403", "Access Denied") == "access denied"
+    # Normal postings (including closed postings or long text mentioning "not available") are readable.
+    assert unreadable_posting_reason(200, "Posting", "Build Python tools. Posting closed.") is None
+    long_desc = "Build Python APIs. " * 60 + "On-site parking is not available."
+    assert unreadable_posting_reason(200, "Software Intern", long_desc) is None

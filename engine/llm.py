@@ -15,6 +15,7 @@ from core.config import CvSettings
 from core.errors import ConfigError
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+_REASONING_TYPES = ("reasoning", "thinking", "thought")
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
@@ -101,10 +102,16 @@ def _response_text(data: dict) -> str:
         choice = data["choices"][0]
         raw = choice.get("message", {}).get("content") or choice.get("text")
     if isinstance(raw, list):
+        # Reasoning models send their thinking as separate items; it must never reach a form.
         return "".join(
             item if isinstance(item, str) else item.get("text", "") or item.get("content", "")
             for item in raw
-            if isinstance(item, str | dict)
+            if isinstance(item, str)
+            or (
+                isinstance(item, dict)
+                and item.get("type") not in _REASONING_TYPES
+                and not item.get("thought")
+            )
         )
     if isinstance(raw, dict):
         return raw.get("text", "") or raw.get("content", "")
