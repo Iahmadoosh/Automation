@@ -40,6 +40,7 @@ It has two independent tools that share one LLM client:
 main.py                 LinkedIn entry point (prototype)
 coop.py                 uOttawa co-op entry point: login | inspect | run | summary | notify-test
 cv.py                   Tailored CV generator: check | test-ai | make
+doctor.py               Setup checker (env, profile, resume, Playwright, LM Studio/Gemini, Telegram)
 adapters/
   linkedin.py           LinkedIn page actions
   uottawa_index.py      IndexNavigator: SSO -> dashboard -> IndEX Jobs card -> IndEX login,
@@ -56,6 +57,7 @@ engine/
   screening.py          Qwen prompts for free-text answers and multiple-choice (radio) questions
   llm.py                LM Studio and Gemini clients behind one query() interface
   cv.py                 Master resume -> tailored CV (selection, rewording, fact checks, layout)
+  fit.py                Posting fit scoring (LLM + keyword fallback) and allow/block lists
 core/
   config.py             .env -> frozen settings
   throttle.py           Jittered pauses, per-application rate limit, exponential backoff
@@ -107,10 +109,16 @@ resumes). Start LM Studio's local server with your Qwen model loaded.
 
 ### Commands
 ```powershell
+python doctor.py                     # check .env, profile, resume, Chromium, LLM, and Telegram
+python doctor.py --no-telegram       # same checks without sending a test Telegram message
 python coop.py login                 # sign in once (SSO/MFA + IndEX); saves data/coop_auth.json
 python coop.py run --preview         # filters + cards + posting pages only; never clicks Apply
 python coop.py run                   # dry run (default): fill forms, stop before Submit
 python coop.py run --live            # submit; asks "Submit this application? [y/N]" each time
+python coop.py run --live --approve phone  # approve or skip each application from Telegram
+python coop.py run --unattended --live --approve phone --cvs --expand yes  # headless unattended run
+python coop.py run --unattended --live --approve auto --expand no          # auto-submit only clean, high-fit forms
+python coop.py run --min-fit 70      # override COOP_MIN_FIT (default 60) for this run
 python coop.py run --expand no       # don't ask about non-Ottawa listings (or --expand yes)
 python coop.py run --max 20          # raise the per-run cap (default 5)
 python coop.py run --cvs             # also make a tailored CV for each posting (see below)
@@ -210,16 +218,41 @@ python coop.py summary --print            # show it in the terminal instead of s
 python coop.py summary --date 2026-11-24  # summarise another day
 ```
 
-### Send it automatically every evening
-Windows Task Scheduler (run once in PowerShell; adjust the project path and the time):
+### Run it automatically
+First verify your setup passes cleanly with `python doctor.py`, then register two Windows Task
+Scheduler jobs (run once in PowerShell; adjust `$dir` and the times to suit you):
+
 ```powershell
 $dir = "$HOME\Automation"
-$action = New-ScheduledTaskAction -Execute "$dir\.venv\Scripts\python.exe" -Argument "coop.py summary" -WorkingDirectory $dir
-$trigger = New-ScheduledTaskTrigger -Daily -At 9pm
+$py = "$dir\.venv\Scripts\python.exe"
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable
-Register-ScheduledTask -TaskName "Job hunt summary" -Action $action -Trigger $trigger -Settings $settings
+
+# Morning unattended run (sends each ready application to your phone to Approve or Skip)
+$runAction = New-ScheduledTaskAction -Execute $py `
+  -Argument "coop.py run --unattended --live --approve phone --cvs --expand yes" `
+  -WorkingDirectory $dir
+$runTrigger = New-ScheduledTaskTrigger -Daily -At 8am
+Register-ScheduledTask -TaskName "Co-op auto-applier" -Action $runAction -Trigger $runTrigger -Settings $settings
+
+# Evening 9 PM daily summary
+$sumAction = New-ScheduledTaskAction -Execute $py -Argument "coop.py summary" -WorkingDirectory $dir
+$sumTrigger = New-ScheduledTaskTrigger -Daily -At 9pm
+Register-ScheduledTask -TaskName "Job hunt summary" -Action $sumAction -Trigger $sumTrigger -Settings $settings
 ```
-`-StartWhenAvailable` sends a missed summary as soon as the PC is back on.
+
+`-StartWhenAvailable` runs a missed task as soon as your PC is awake. Two overlapping runs cannot
+collide (a lock file protects each run and expires automatically after 3 hours if a run crashes).
+
+**MFA limit:** Microsoft SSO and Duo/Authenticator MFA are never automated. Whenever your saved
+login in `data/coop_auth.json` expires, the unattended run detects the sign-in redirect, stops
+cleanly, and sends you a Telegram alert (`Login needed: run python coop.py login on your PC`).
+Run `python coop.py login` on your PC to sign in again and refresh the saved session.
+
+**Fit scoring & block lists:** Before filling any form, each posting is checked against
+`COOP_ALLOW_COMPANIES`, `COOP_BLOCK_COMPANIES`, and `COOP_BLOCK_KEYWORDS` in `.env`, then scored
+0–100 against your resume (`COOP_MIN_FIT`, default `60`). Low-fit postings are skipped before form
+filling (`skipped_low_fit`), and scores appear in both Telegram approval prompts and the evening
+summary.
 
 Referral drafts are read from `logs/outreach/drafts-YYYYMMDD.json` (a list of objects with `name`,
 `company`, `profile_url` and `message`). The outreach tool that writes them is still to come, so
@@ -229,7 +262,7 @@ until then the summary reports 0 connections.
 ```powershell
 python -m pytest
 python -m ruff check .
-python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py engine/resume.py engine/screening.py engine/cv.py engine/llm.py coop.py cv.py tests
+python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py engine/resume.py engine/screening.py engine/cv.py engine/llm.py engine/fit.py coop.py cv.py doctor.py tests
 ```
 `tests/test_coop_flow.py` drives the real applier through a fake two-tier portal (dashboard -> IndEX
 popup -> login -> filters -> cards -> intermediary page -> form). It checks Ottawa-first ordering,
