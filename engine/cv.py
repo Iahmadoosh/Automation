@@ -139,7 +139,7 @@ def parse_master(data: Mapping) -> MasterResume:
     contact_raw = data.get("contact") or {}
     if not isinstance(contact_raw, Mapping):
         raise ConfigError("'contact' must be a set of fields (email:, phone:, ...).")
-    order = ("email", "phone", "location", "linkedin", "github", "portfolio")
+    order = ("location", "phone", "email", "linkedin", "github", "portfolio")
     contact = tuple(
         str(contact_raw[k]).strip()
         for k in (*order, *(k for k in contact_raw if k not in order))
@@ -433,13 +433,9 @@ def shorten(cv: TailoredCV) -> bool:
 CSS = """
 @page { size: Letter; margin: 0.5in 0.55in; }
 * { box-sizing: border-box; }
-body { font-family: Calibri, Carlito, "Segoe UI", Arial, sans-serif; font-size: 10.5pt; color: #111;
-       line-height: 1.25; margin: 0; }
-h1 { font-size: 20pt; margin: 0; text-align: center; letter-spacing: .5px; }
-.contact { text-align: center; font-size: 9.5pt; margin: 2px 0 6px; }
-.contact a { color: #111; text-decoration: none; }
-h2 { font-size: 11pt; text-transform: uppercase; letter-spacing: .8px; border-bottom: 1px solid #333;
-     margin: 9px 0 4px; padding-bottom: 1px; }
+body { margin: 0; }
+h1 { margin: 0; }
+.contact a { color: inherit; text-decoration: none; }
 .row { display: flex; justify-content: space-between; gap: 12px; }
 .row .left { font-weight: bold; }
 .row .right { white-space: nowrap; }
@@ -451,12 +447,46 @@ p { margin: 0; }
 .skills p { margin: 1px 0; }
 """
 
+# CV_STYLE: (style sheet, contact separator). Fonts are system ones Chromium already has, with fallbacks.
+STYLES = {
+    "classic": (
+        """
+body { font-family: "Times New Roman", Times, "Liberation Serif", "Nimbus Roman", serif; font-size: 10.5pt;
+       color: #000; line-height: 1.3; }
+header { border-top: 1px solid #000; margin-bottom: 6px; }
+h1 { font-size: 22pt; font-weight: bold; font-variant: small-caps; letter-spacing: .5px; text-align: center;
+     padding: 5px 0 3px; border-bottom: 2.5px solid #000; }
+.contact { text-align: center; font-size: 9.5pt; border-top: 1px solid #000; margin-top: 2px;
+           padding-top: 6px; }
+.sep { font-size: 7pt; margin: 0 5px; vertical-align: 1px; }
+h2 { font-size: 12pt; font-variant: small-caps; letter-spacing: .5px; border-bottom: .75px solid #000;
+     margin: 9px 0 4px; padding-bottom: 1px; }
+li { margin: 2px 0; }
+""",
+        "&#9670;",
+    ),
+    "modern": (
+        """
+body { font-family: "Century Gothic", "URW Gothic", "Avenir Next", "Segoe UI", Arial, sans-serif;
+       font-size: 10pt; color: #3a3a3a; line-height: 1.3; }
+header { text-align: right; margin-bottom: 8px; }
+h1 { font-size: 26pt; font-weight: bold; text-transform: uppercase; letter-spacing: .5px; color: #000; }
+.contact { font-size: 9pt; color: #000; margin-top: 2px; }
+.sep { margin: 0 5px; }
+h2 { font-size: 10.5pt; text-transform: uppercase; letter-spacing: 1.5px; color: #000;
+     border-bottom: 1px solid #bbb; margin: 9px 0 4px; padding-bottom: 2px; }
+.row .left { color: #000; }
+""",
+        "|",
+    ),
+}
+
 
 def _e(text: str) -> str:
     return html.escape(str(text), quote=True)
 
 
-def _contact_html(contact: Sequence[str]) -> str:
+def _contact_html(contact: Sequence[str], separator: str) -> str:
     parts = []
     for c in contact:
         if c.startswith(("http://", "https://")):
@@ -466,7 +496,7 @@ def _contact_html(contact: Sequence[str]) -> str:
             parts.append(f'<a href="mailto:{_e(c)}">{_e(c)}</a>')
         else:
             parts.append(_e(c))
-    return " &nbsp;|&nbsp; ".join(parts)
+    return f' <span class="sep">{separator}</span> '.join(parts)
 
 
 def _entry_html(item: Item, bullets: Sequence[str], project: bool) -> str:
@@ -489,8 +519,12 @@ def _entry_html(item: Item, bullets: Sequence[str], project: bool) -> str:
     return "".join(out)
 
 
-def render_html(master: MasterResume, cv: TailoredCV) -> str:
-    body = [f"<h1>{_e(master.name)}</h1>", f'<div class="contact">{_contact_html(master.contact)}</div>']
+def render_html(master: MasterResume, cv: TailoredCV, style: str = "classic") -> str:
+    style_css, separator = STYLES[style]
+    body = [
+        f'<header><h1>{_e(master.name)}</h1><div class="contact">{_contact_html(master.contact, separator)}'
+        "</div></header>"
+    ]
     if cv.summary:
         body += ["<h2>Summary</h2>", f"<p>{_e(cv.summary)}</p>"]
     if master.education:
@@ -521,7 +555,7 @@ def render_html(master: MasterResume, cv: TailoredCV) -> str:
             body.append(f"<h2>{_e(section)}</h2><ul>" + "".join(f"<li>{_e(x)}</li>" for x in lines) + "</ul>")
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        f"<title>{_e(master.name)} - Resume</title><style>{CSS}</style></head>"
+        f"<title>{_e(master.name)} - Resume</title><style>{CSS}{style_css}</style></head>"
         f"<body>{''.join(body)}</body></html>"
     )
 
@@ -576,12 +610,14 @@ class CvMaker:
         out_dir: Path,
         render_pdf=None,  # Callable[[str, Path], int]: html -> pdf file, returns page count
         max_projects: int = 3,
+        style: str = "classic",
     ) -> None:
         self.master = master
         self.llm = llm
         self.out_dir = out_dir
         self.render_pdf = render_pdf
         self.max_projects = max_projects
+        self.style = style
 
     def folder_for(self, job: JobPosting, day) -> Path:
         name = f"{day:%Y%m%d}-{_slug(job.company)}-{_slug(job.title)}"
@@ -611,7 +647,7 @@ class CvMaker:
         pdf_path = folder / "cv.pdf" if self.render_pdf else None
         pages = 0
         for _ in range(MAX_SHORTEN_STEPS + 1):
-            page_html = render_html(self.master, cv)
+            page_html = render_html(self.master, cv, self.style)
             if pdf_path is None:
                 break
             pages = self.render_pdf(page_html, pdf_path)

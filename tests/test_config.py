@@ -19,6 +19,7 @@ ENV_VARS = (
     "COOP_MIN_DELAY",
     "COOP_MAX_DELAY",
     "CV_PROVIDER",
+    "CV_STYLE",
     "GEMINI_API_KEY",
     "LLM_MODEL",
     "LLM_WRITING_MODEL",
@@ -103,6 +104,15 @@ def test_cv_settings_defaults_and_validation(tmp_path):
         load_cv_settings(write_env(tmp_path, "CV_PROVIDER=gemini\n"))
     with pytest.raises(ConfigError, match="CV_PROVIDER"):
         load_cv_settings(write_env(tmp_path, "CV_PROVIDER=openai\n"))
+
+
+def test_cv_style_defaults_to_classic_and_is_validated(tmp_path, monkeypatch):
+    assert load_cv_settings(write_env(tmp_path, "")).style == "classic"
+    monkeypatch.setenv("CV_STYLE", "Modern")
+    assert load_cv_settings(write_env(tmp_path, "")).style == "modern"
+    monkeypatch.setenv("CV_STYLE", "fancy")
+    with pytest.raises(ConfigError, match="CV_STYLE"):
+        load_cv_settings(write_env(tmp_path, ""))
 
 
 def test_fit_and_approval_settings(tmp_path, monkeypatch):

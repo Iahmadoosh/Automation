@@ -387,7 +387,12 @@ def main(argv: list[str] | None = None) -> int:
             cv_settings, master, cv_llm = cv_parts
             pdf_browser = p.chromium.launch(headless=True)  # PDF printing needs headless Chromium
             cv_maker = CvMaker(
-                master, cv_llm, cv_settings.out_dir, make_pdf_renderer(pdf_browser), cv_settings.max_projects
+                master,
+                cv_llm,
+                cv_settings.out_dir,
+                make_pdf_renderer(pdf_browser),
+                cv_settings.max_projects,
+                cv_settings.style,
             )
             print(f"Tailored CVs on, written by {cv_llm.name if cv_llm else 'keyword matching'}.")
         bot = UOttawaCoopApplier(

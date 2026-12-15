@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from datetime import date
+from pathlib import Path
 
 import pytest
 
@@ -163,6 +164,89 @@ def test_render_html_escapes_and_links():
     page = render_html(master, keyword_tailor(master, JOB))
     assert "&lt;Jane&gt;" in page and "<Jane>" not in page
     assert '<a href="https://github.com/j">github.com/j</a>' in page
+
+
+FULL_CONTACT = {
+    "email": "jane@uottawa.ca",
+    "phone": "613-555-0100",
+    "location": "Ottawa, ON K1N 6N5",
+    "linkedin": "https://linkedin.com/in/jane",
+    "github": "https://github.com/jane",
+}
+
+
+def test_contact_line_reads_location_phone_email_then_links():
+    master = parse_master({"name": "Jane", "contact": FULL_CONTACT})
+    assert master.contact == (
+        "Ottawa, ON K1N 6N5", "613-555-0100", "jane@uottawa.ca",
+        "https://linkedin.com/in/jane", "https://github.com/jane",
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "style, separator, look",
+    [
+        ("classic", "&#9670;", ["font-variant: small-caps", "serif", "border-bottom: 2.5px solid"]),
+        ("modern", "|", ["text-transform: uppercase", "sans-serif", "text-align: right"]),
+    ],
+)
+def test_render_html_styles(style, separator, look):
+    master = parse_master({"name": "Jane Doe", "contact": FULL_CONTACT})
+    page = render_html(master, keyword_tailor(master, JOB), style)
+    assert f'Ottawa, ON K1N 6N5 <span class="sep">{separator}</span> 613-555-0100' in page
+    assert '<a href="https://linkedin.com/in/jane">linkedin.com/in/jane</a>' in page
+    assert '<a href="https://github.com/jane">github.com/jane</a>' in page
+    assert all(rule in page for rule in look)
+    assert render_html(master, keyword_tailor(master, JOB)) == render_html(
+        master, keyword_tailor(master, JOB), "classic"
+    )
+
+
+@pytest.mark.parametrize("style", ["classic", "modern"])
+def test_real_pdf_fits_one_page_in_both_styles_and_keeps_master_wording(tmp_path, style):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    from adapters.cv_pdf import make_pdf_renderer
+
+    bullets = [
+        f"Automated regression suite {n} with Playwright and pytest, covering login, search, checkout"
+        for n in range(1, 7)
+    ]
+    long = parse_master(
+        {
+            "name": "Jane Doe", "contact": FULL_CONTACT,
+            "summary": "CS co-op student who builds tools in Python.",
+            "education": [{"school": "University of Ottawa", "degree": "BSc CS",
+                           "details": ["Coursework: DSA"]}],
+            "skills": {"Languages": ["Python", "Java"], "Tools": ["Playwright", "pytest"]},
+            "experience": [{"id": f"job{i}", "title": f"Tester {i}", "company": "Acme", "bullets": bullets}
+                           for i in range(3)],
+            "projects": [{"id": f"p{i}", "name": f"Project {i}", "tech": ["Python"], "bullets": bullets}
+                         for i in range(2)],
+        }
+    )  # fmt: skip
+    pages: list[int] = []
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except sync_api.Error as exc:
+            pytest.skip(f"Chromium not installed: {exc}")
+        render = make_pdf_renderer(browser)
+
+        def counted(html: str, path: Path) -> int:
+            pages.append(render(html, path))
+            return pages[-1]
+
+        out = CvMaker(long, None, tmp_path, counted, style=style).make(JOB, date(2026, 11, 24))
+        browser.close()
+
+    assert pages[0] > 1, pages  # the full CV overflowed ...
+    assert out.pages == 1, out.warnings  # ... and the existing shrink loop fit it on one page
+    from pypdf import PdfReader
+
+    assert len(PdfReader(str(out.pdf)).pages) == 1
+    kept = [line[4:] for line in (out.folder / "cv.txt").read_text(encoding="utf-8").splitlines()
+            if line.startswith("  - ")]  # fmt: skip
+    assert kept and all(line in bullets for line in kept)  # every line still comes from the master
 
 
 def test_cv_maker_shrinks_to_one_page_and_reuses_output(tmp_path):

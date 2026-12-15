@@ -94,7 +94,14 @@ def main(argv: list[str] | None = None) -> int:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            maker = CvMaker(master, llm, settings.out_dir, make_pdf_renderer(browser), settings.max_projects)
+            maker = CvMaker(
+                master,
+                llm,
+                settings.out_dir,
+                make_pdf_renderer(browser),
+                settings.max_projects,
+                settings.style,
+            )
             if llm:
                 print(f"Tailoring with {llm.name} (a local model can take a minute or two) ...")
             print_result(maker.make(job, date.today(), force=args.command == "check" or args.force))
