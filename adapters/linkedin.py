@@ -29,32 +29,6 @@ class LinkedInAdapter:
         print(f"Navigating to: {search_url}")
         self.page.goto(search_url, wait_until="domcontentloaded")
         self.page.wait_for_timeout(3000)
-    def select_first_job(self) -> bool:
-        print("Waiting for job listings to load...")
-        
-        # Selector list covering LinkedIn's recent DOM variations
-        card_selectors = [
-            "li[data-occludable-job-id]",
-            "div.job-card-container",
-            "li.jobs-search-results__list-item",
-            ".scaffold-layout__list-item",
-            "div[data-job-id]"
-        ]
-        
-        combined_selector = ", ".join(card_selectors)
-        job_card = self.page.locator(combined_selector).first
-
-        try:
-            job_card.wait_for(state="visible", timeout=12000)
-            job_card.scroll_into_view_if_needed()
-            job_card.click()
-            print("Selected first job card.")
-            self.page.wait_for_timeout(2000)
-            return True
-        except Exception as e:
-            print(f"Could not locate job cards: {e}")
-            return False
-
     def click_easy_apply(self) -> bool:
         print("Looking for Easy Apply button...")
 

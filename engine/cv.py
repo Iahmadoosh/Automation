@@ -8,6 +8,7 @@ come from the master resume, and every reworded line is checked:
 Anything that fails a check is replaced by your original wording and reported as a warning.
 """
 
+import hashlib
 import html
 import json
 import re
@@ -189,6 +190,7 @@ class JobPosting:
     title: str
     company: str
     description: str
+    job_id: str = ""
 
 
 @dataclass
@@ -221,8 +223,13 @@ def _new_terms(line: str, allowed_text: str, job_text: str) -> list[str]:
         low = token.lower().strip(".")
         if token == token.lower() and not any(c.isdigit() or c in "+#." for c in token):
             continue  # plain lowercase words aren't tool names
-        if i == 0 and token[:1].isupper() and token[1:].islower():
-            continue  # sentence-initial capital ("Built", "Led")
+        if (
+            i == 0
+            and token[:1].isupper()
+            and token[1:].islower()
+            and re.search(rf"\b{re.escape(low)}\b", job_text)
+        ):
+            continue  # sentence-initial capital of a word the job uses in lowercase ("Built", "Led")
         if low in _STOP or len(low) < 2:
             continue
         if low in job and low not in allowed:
@@ -555,6 +562,10 @@ def _slug(text: str, limit: int = 40) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")[:limit] or "job"
 
 
+def _job_text(job: JobPosting) -> str:
+    return f"{job.title}\n{job.company}\n\n{job.description}\n"
+
+
 class CvMaker:
     """Tailors, lays out and saves one CV per job under out_dir/<date>-<company>-<title>/."""
 
@@ -573,7 +584,16 @@ class CvMaker:
         self.max_projects = max_projects
 
     def folder_for(self, job: JobPosting, day) -> Path:
-        return self.out_dir / f"{day:%Y%m%d}-{_slug(job.company)}-{_slug(job.title)}"
+        name = f"{day:%Y%m%d}-{_slug(job.company)}-{_slug(job.title)}"
+        if job.job_id:
+            return self.out_dir / f"{name}-{_slug(job.job_id, 20)}"
+        folder = self.out_dir / name
+        saved = folder / "job.txt"
+        text = _job_text(job)
+        # read_text turns \r\n into \n, so compare like with like.
+        if saved.exists() and saved.read_text(encoding="utf-8") != re.sub(r"\r\n?", "\n", text):
+            return self.out_dir / f"{name}-{hashlib.sha256(text.encode()).hexdigest()[:8]}"
+        return folder
 
     def make(self, job: JobPosting, day, force: bool = False) -> CvOutput:
         folder = self.folder_for(job, day)
@@ -602,9 +622,7 @@ class CvMaker:
 
         (folder / "cv.html").write_text(page_html, encoding="utf-8")
         (folder / "cv.txt").write_text(cv_text(self.master, cv), encoding="utf-8")
-        (folder / "job.txt").write_text(
-            f"{job.title}\n{job.company}\n\n{job.description}\n", encoding="utf-8"
-        )
+        (folder / "job.txt").write_text(_job_text(job), encoding="utf-8")
         report = {"job": job.title, "company": job.company, "source": cv.source, "pages": pages,
                   "warnings": cv.warnings}  # fmt: skip
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Ordered most-specific first: the first alias contained in a label wins.
 _FIELD_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -27,6 +28,13 @@ _ID_IN_URL = re.compile(r"(?:posting|job)[_-]?id=(\w+)", re.IGNORECASE)
 _WORD_LIMIT = re.compile(r"(\d{2,4})\s*(?:words?|mots?)\b", re.IGNORECASE)
 _CHAR_LIMIT = re.compile(r"(\d{2,5})\s*(?:characters?|chars?|caractères?)\b", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.!?](?=\s|$)")
+# Query parameters that change per visit (sessions, tracking, paging) and never identify a job.
+_TRANSIENT_PARAM = re.compile(
+    r"^(session.*|sid|jsessionid|token|csrf.*|utm_.*|fbclid|gclid|ref|source|returnurl|back|ts"
+    r"|timestamp|_|nonce|state|code|page)$",
+    re.IGNORECASE,
+)
+_JSESSIONID = re.compile(r";jsessionid=[^/?#]*", re.IGNORECASE)
 
 _PROFILE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(pattern, re.IGNORECASE), key)
@@ -75,8 +83,27 @@ class JobCard:
     href: str
 
     @property
-    def key(self) -> str:
+    def legacy_key(self) -> str:
+        """The key before links were part of it; older applied logs hold these."""
         return f"{self.title}|{self.organization}|{self.location}".lower()
+
+    @property
+    def key(self) -> str:
+        canonical = canonical_href(self.href)
+        return f"{self.legacy_key}|{canonical}" if canonical else self.legacy_key
+
+
+def canonical_href(href: str) -> str:
+    """Stable form of a listing link for identity checks; "" when the link goes nowhere."""
+    href = href.strip()
+    if not href or href.startswith(("#", "javascript:")) or href == "about:blank":
+        return ""
+    parts = urlsplit(href)
+    path = _JSESSIONID.sub("", parts.path)
+    path = path.rstrip("/") or ("/" if path else "")
+    params = parse_qsl(parts.query, keep_blank_values=True)
+    query = urlencode(sorted((k, v) for k, v in params if not _TRANSIENT_PARAM.match(k)))
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, query, ""))
 
 
 @dataclass(frozen=True)

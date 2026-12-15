@@ -1,7 +1,12 @@
+import argparse
+import json
+from types import SimpleNamespace
+
 import pytest
 
 import coop
-from core.errors import LayoutChangedError
+from adapters.uottawa_coop import ApplicationResult, ApplicationStatus
+from core.errors import LayoutChangedError, SessionExpiredError
 
 
 def test_unattended_defaults_to_phone_approval():
@@ -53,3 +58,63 @@ def test_min_fit_cli_override_and_bounds():
     with pytest.raises(SystemExit) as exit_:
         coop._parse_args(["run", "--min-fit", "150"])
     assert exit_.value.code == 2
+
+
+class FakeBot:
+    """Stands in for UOttawaCoopApplier in coop._run: processes some listings, then fails."""
+
+    def __init__(self, done: int, error: Exception | None) -> None:
+        self.done, self.error = done, error
+        self.results: list[ApplicationResult] = []
+        self.context = SimpleNamespace(pages=[object()])
+
+    def run(self, **_: object) -> list[ApplicationResult]:
+        self.results = []
+        for n in range(self.done):
+            self.results.append(
+                ApplicationResult("Ottawa", f"J-{n}", "Dev", "Acme", "Ottawa", ApplicationStatus.DRY_RUN)
+            )
+        if self.error:
+            raise self.error
+        return self.results
+
+    def save_session(self) -> None:
+        pass
+
+    def capture_failure(self, page: object, label: str) -> str:
+        return ""
+
+
+def _run(tmp_path, bot: FakeBot) -> int:
+    settings = SimpleNamespace(log_dir=tmp_path, password="pw", max_applications=5)
+    args = argparse.Namespace(max=None, yes=False, expand="no")
+    return coop._run(bot, args, settings, "dry", None)
+
+
+@pytest.mark.parametrize(
+    "error, code",
+    [(SessionExpiredError("expired"), 3), (LayoutChangedError("moved"), 4)],
+)
+def test_failed_run_still_reports_listings_done_so_far(tmp_path, error, code):
+    assert _run(tmp_path, FakeBot(2, error)) == code
+    [report] = tmp_path.glob("run-dry-*.json")
+    assert [r["job_id"] for r in json.loads(report.read_text(encoding="utf-8"))] == ["J-0", "J-1"]
+
+
+def test_crash_after_one_listing_reports_it_and_reraises(tmp_path):
+    with pytest.raises(RuntimeError):
+        _run(tmp_path, FakeBot(1, RuntimeError("boom")))
+    [report] = tmp_path.glob("run-dry-*.json")
+    assert len(json.loads(report.read_text(encoding="utf-8"))) == 1
+
+
+def test_failure_before_any_listing_writes_no_report(tmp_path):
+    assert _run(tmp_path, FakeBot(0, SessionExpiredError("expired"))) == 3
+    (tmp_path / "run.lock").write_text("held", encoding="utf-8")
+    assert _run(tmp_path, FakeBot(3, None)) == 6  # locked: never started
+    assert not list(tmp_path.glob("run-*.json"))
+
+
+def test_finished_run_reports_once_even_when_empty(tmp_path):
+    assert _run(tmp_path, FakeBot(0, None)) == 0
+    assert len(list(tmp_path.glob("run-dry-*.json"))) == 1

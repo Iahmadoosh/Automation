@@ -8,6 +8,7 @@ from adapters.coop_parsing import (
     FieldAction,
     FormField,
     Posting,
+    canonical_href,
     enforce_limits,
     group_by_location,
     group_radios,
@@ -213,6 +214,28 @@ class TestJobBoard:
         local, other = group_by_location(cards, re.compile(r"\bottawa\b", re.I))
         assert [c.title for c in local] == ["B", "D"]
         assert [c.title for c in other] == ["A", "C"]
+
+    @pytest.mark.parametrize("href", ["", "  ", "#", "#top", "javascript:void(0)", "about:blank"])
+    def test_canonical_href_of_links_that_go_nowhere_is_empty(self, href):
+        assert canonical_href(href) == ""
+
+    def test_canonical_href_keeps_job_ids_and_drops_transient_params(self):
+        href = (
+            "HTTPS://Index.Test/jobs/view/;jsessionid=AB12?sessionKey=1&utm_source=mail&postingId=55"
+            "&csrfToken=x&b=2&page=3&_=99#apply"
+        )
+        assert canonical_href(href) == "https://index.test/jobs/view?b=2&postingId=55"
+        assert canonical_href("/") == "/"
+        assert canonical_href("/jobs/55/") == "/jobs/55"
+
+    def test_card_key_tells_apart_jobs_by_link_but_not_by_session_params(self):
+        def card(href: str):
+            return parse_card({"linkText": "Dev", "href": href, "text": "Dev\nOrganization: Ciena"})
+
+        assert card("/view?postingId=1&sid=a").key == card("/view?sid=b&postingId=1").key
+        assert card("/view?postingId=1").key != card("/view?postingId=2").key
+        assert card("#").key == card("javascript:void(0)").key == "dev|ciena|"
+        assert card("/view?postingId=1").legacy_key == "dev|ciena|"
 
     @pytest.mark.parametrize(
         "options,wanted,expected",

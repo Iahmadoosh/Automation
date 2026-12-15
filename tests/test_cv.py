@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -88,6 +89,16 @@ def test_check_line_blocks_new_numbers_and_copied_tools():
     assert check_line("Eager to join Acme as a QA Automation Intern", original, MASTER, JOB) is None
 
 
+def test_check_line_sentence_initial_word():
+    job = JobPosting("Dev", "Acme", "You built tools before. Kubernetes is a must.")
+    original = MASTER.projects[0].text
+    assert check_line("Built a Python bot with Playwright", original, MASTER, job) is None
+    problem = check_line("Kubernetes deployment of a Python bot", original, MASTER, job)
+    assert problem and "Kubernetes" in problem
+    with_k8s = parse_master({"name": "J", "skills": {"Tools": ["Kubernetes", "Python"]}})
+    assert check_line("Kubernetes deployment of a Python bot", original, with_k8s, job) is None
+
+
 def test_keyword_tailor_orders_by_relevance_and_keeps_wording():
     cv = keyword_tailor(MASTER, JOB, max_projects=2)
     assert [it.id for it, _ in cv.projects] == ["bot", "sched"]
@@ -172,6 +183,24 @@ def test_cv_maker_shrinks_to_one_page_and_reuses_output(tmp_path):
     assert again.reused and len(rendered) == 3
     maker.make(JOB, date(2026, 11, 24), force=True)
     assert len(rendered) > 3
+
+
+def test_cv_maker_keeps_same_titled_postings_apart(tmp_path):
+    maker = CvMaker(MASTER, None, tmp_path)
+    day = date(2026, 11, 24)
+    first = maker.make(replace(JOB, job_id="J-1"), day)
+    second = maker.make(replace(JOB, job_id="J/2"), day)
+    assert first.folder.name == "20261124-Acme-QA-Automation-Intern-J-1"
+    assert second.folder.name == "20261124-Acme-QA-Automation-Intern-J-2"
+    assert maker.make(replace(JOB, job_id="J-1"), day).reused
+
+    plain = maker.make(JOB, day)
+    other = maker.make(replace(JOB, description="Write Java services."), day)
+    assert plain.folder.name == "20261124-Acme-QA-Automation-Intern"
+    assert other.folder != plain.folder and other.folder.name.startswith(plain.folder.name + "-")
+    again = maker.make(replace(JOB, description="Write Java services."), day)
+    assert again.reused and again.folder == other.folder
+    assert maker.make(JOB, day).reused
 
 
 def test_cv_maker_warns_when_it_cannot_fit(tmp_path):

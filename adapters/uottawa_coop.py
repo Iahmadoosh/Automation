@@ -23,6 +23,7 @@ from adapters.coop_parsing import (
     JobCard,
     Posting,
     RadioGroup,
+    canonical_href,
     group_by_location,
     group_radios,
     map_posting,
@@ -208,10 +209,6 @@ class _RunState:
         return self.attempted >= self.max_applications
 
 
-def _is_navigable(href: str) -> bool:
-    return bool(href) and not href.startswith(("javascript:", "#")) and href != "about:blank"
-
-
 def _safe_name(text: str) -> str:
     return re.sub(r"[^\w.-]+", "_", text)[:60] or "posting"
 
@@ -264,6 +261,7 @@ class UOttawaCoopApplier:
         self._board: Page | None = None
         self._board_url = ""
         self._dialogs: list[str] = []
+        self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
         # Never let a portal confirm() submit anything on our behalf.
         context.on("page", lambda p: p.on("dialog", self._dismiss_dialog))
         page.on("dialog", self._dismiss_dialog)
@@ -318,7 +316,7 @@ class UOttawaCoopApplier:
         current = next((c for c in self.navigator.scrape_cards(board) if c.key == card.key), None)
         if current is None:
             raise LayoutChangedError("Listing is no longer on the filtered board.")
-        if _is_navigable(current.href):
+        if canonical_href(current.href):
             work = self.context.new_page()
             goto_with_backoff(work, urljoin(board.url, current.href))
             settle(work)
@@ -562,7 +560,8 @@ class UOttawaCoopApplier:
             return
         try:
             out = self.cv_maker.make(
-                JobPosting(posting.title, posting.company, posting.description), date.today()
+                JobPosting(posting.title, posting.company, posting.description, job_id=posting.job_id),
+                date.today(),
             )
         except (OSError, PlaywrightError, ValueError) as exc:
             print(f"  CV not made: {str(exc).splitlines()[0]}")
@@ -594,7 +593,7 @@ class UOttawaCoopApplier:
     def _process_card(
         self, group: str, card: JobCard, state: _RunState, *, dry_run: bool, auto_confirm: bool, preview: bool
     ) -> ApplicationResult:
-        if card.key in state.applied:
+        if card.key in state.applied or card.legacy_key in state.applied:
             return ApplicationResult.for_card(group, card, ApplicationStatus.ALREADY_APPLIED)
         result = ApplicationResult.for_card(group, card, ApplicationStatus.DRY_RUN)
         if _PDF_POSTING.search(card.href):
@@ -627,9 +626,7 @@ class UOttawaCoopApplier:
             self._return_to_board(work)
         return result
 
-    def _process_group(
-        self, group: str, cards: list[JobCard], state: _RunState, results: list, **mode
-    ) -> None:
+    def _process_group(self, group: str, cards: list[JobCard], state: _RunState, **mode) -> None:
         print(f"\n=== {group}: {len(cards)} listing(s) ===")
         for card in cards:
             if state.capped:
@@ -640,7 +637,7 @@ class UOttawaCoopApplier:
             )
             result = self._process_card(group, card, state, **mode)
             print(f"  -> {result.status.value}{': ' + result.reason if result.reason else ''}")
-            results.append(result)
+            self.results.append(result)
 
     def run(
         self,
@@ -651,6 +648,7 @@ class UOttawaCoopApplier:
         expand: str = "ask",
         preview: bool = False,
     ) -> list[ApplicationResult]:
+        self.results = []
         self._open_filtered_board()
         cards = self.navigator.scrape_cards(self._board)
         if not cards:
@@ -661,17 +659,16 @@ class UOttawaCoopApplier:
         print(f"\nFound {len(cards)} listing(s): {len(ottawa)} in Ottawa, {len(elsewhere)} elsewhere.")
 
         state = _RunState(self._load_applied(), max_applications)
-        results: list[ApplicationResult] = []
         mode = {"dry_run": dry_run, "auto_confirm": auto_confirm, "preview": preview}
-        self._process_group("Ottawa", ottawa, state, results, **mode)
+        self._process_group("Ottawa", ottawa, state, **mode)
 
         if not elsewhere or state.capped:
-            return results
+            return self.results
         wants_more = {"yes": True, "no": False}.get(expand)
         if wants_more is None:
             wants_more = self.confirm(EXPAND_PROMPT)
         if wants_more:
-            self._process_group("Outside Ottawa", elsewhere, state, results, **mode)
+            self._process_group("Outside Ottawa", elsewhere, state, **mode)
         else:
             print(f"Skipping {len(elsewhere)} listing(s) outside Ottawa.")
-        return results
+        return self.results

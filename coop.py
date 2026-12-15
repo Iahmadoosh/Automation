@@ -255,17 +255,18 @@ def _run(
     notifier: TelegramNotifier | None,
 ) -> int:
     """The run itself, under the run lock. Whole-run failures alert your phone when Telegram is set up."""
+    finished = False
     try:
         with run_lock(settings.log_dir / "run.lock"):
-            results = bot.run(
+            bot.run(
                 dry_run=label != "live",
                 max_applications=args.max or settings.max_applications,
                 auto_confirm=args.yes,
                 expand=args.expand,
                 preview=label == "preview",
             )
+            finished = True
             bot.save_session()  # refresh rolling SSO cookies
-            _report(settings, results, label)
     except RunLockedError as exc:
         print(f"\nNot started: {exc}")
         _alert(notifier, f"Co-op run not started: {_short_reason(exc)}")
@@ -292,8 +293,12 @@ def _run(
         reason = f"{type(exc).__name__}: {_short_reason(exc, settings.password)}"
         _alert(notifier, f"Co-op run crashed: {reason}", shot)
         raise
-    counts = Counter(r.status.value for r in results)
-    lines = [f"Co-op {label} run finished: {len(results)} listing(s)."]
+    finally:
+        # A run that fails midway still logs the listings it got through.
+        if finished or bot.results:
+            _report(settings, bot.results, label)
+    counts = Counter(r.status.value for r in bot.results)
+    lines = [f"Co-op {label} run finished: {len(bot.results)} listing(s)."]
     lines += [f"{status}: {n}" for status, n in counts.most_common()]
     _alert(notifier, "\n".join(lines))
     return 0
