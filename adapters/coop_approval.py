@@ -49,7 +49,10 @@ def approval_text(result: ApplicationResult) -> str:
         f"Deadline: {result.deadline or 'n/a'}",
     ]
     if result.fit_score is not None:
-        lines.append(f"Fit: {result.fit_score}/100")
+        minimum = f", minimum {result.min_fit}" if result.min_fit is not None else ""
+        lines.append(f"Fit: {result.fit_score}/100 ({result.fit_source or 'unknown'}{minimum})")
+        lines += [f"+ {reason[:200]}" for reason in result.fit_reasons]
+        lines += [f"! {flag[:200]}" for flag in result.fit_red_flags]
     for question, answer in result.answers.items():
         lines += ["", f"Q: {question[:120]}", f"A: {answer[:400]}{'...' if len(answer) > 400 else ''}"]
     if result.manual:

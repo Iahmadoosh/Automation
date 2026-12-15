@@ -105,6 +105,7 @@ class Portal:
         self.logins: list[dict] = []
         self.filters: list[dict] = []
         self.reject_submit = False  # portal re-shows the form with a validation error
+        self.after_submit = "<html><body>Application submitted</body></html>"
         self.form = FORM
         self.cards_by_term: dict[str, list[dict]] | None = None
         self.posting_overrides: dict[int, tuple[int, str]] = {}
@@ -154,7 +155,11 @@ class Portal:
             if self.reject_submit:
                 return html(FORM.replace("<form", "<p>This field is required</p><form"))
             self.submitted.append(req.post_data or "")
-            return html("<html><body>Application submitted</body></html>")
+            if self.after_submit == "sso":
+                return route.fulfill(
+                    status=302, headers={"Location": "https://login.microsoftonline.com/oauth2"}
+                )
+            return html(self.after_submit)
         return route.fulfill(status=404, body="missing")
 
 
@@ -483,3 +488,69 @@ def test_unreadable_posting_pages_error_without_calling_llm(portal):
     assert "not available" in results["Gone Intern"].reason
     assert "CAPTCHA" in results["Blocked Intern"].reason
     assert spy.calls == 0
+
+
+def test_sign_in_redirect_after_submit_is_unconfirmed_and_not_recorded(portal):
+    bot, fake = portal
+    fake.after_submit = "sso"
+    bot.context.route("https://login.microsoftonline.com/**", lambda r: r.fulfill(body="Sign in"))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMIT_UNCONFIRMED
+    assert result.reason == "session expired after Submit"
+    assert result.screenshot.endswith(".png")
+    assert bot._load_applied() == set()
+
+
+def test_page_without_confirmation_text_is_unconfirmed_and_not_recorded(portal):
+    bot, fake = portal
+    fake.after_submit = "<html><body><p>Loading your dashboard</p></body></html>"
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMIT_UNCONFIRMED
+    assert result.reason == "no confirmation text on the page after Submit"
+    assert bot._load_applied() == set()
+
+
+def test_confirmation_page_is_submitted_and_recorded(portal):
+    bot, fake = portal
+    fake.after_submit = "<html><body><h2>Thank you! Your application was received.</h2></body></html>"
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMITTED
+    assert len(bot._load_applied()) == 1
+
+
+def test_on_progress_is_called_once_per_listing(portal):
+    bot, _ = portal
+    calls: list[int] = []
+    bot.on_progress = lambda: calls.append(1)
+
+    results = bot.run(dry_run=True, max_applications=10, expand="yes")
+
+    assert len(calls) == len(results) == 4
+
+
+def test_unattended_phone_approval_shows_fit_reasons_and_threshold(portal):
+    class FitLLM:
+        name = "fake-fit"
+
+        def query(self, system_prompt: str, user_input: str, timeout: float = 60) -> str:
+            return '{"score": 72, "reasons": ["Matched: Python, SQL"], "red_flags": ["Needs a car"]}'
+
+    bot, fake = portal
+    bot.confirm = lambda _: pytest.fail("unattended runs must never prompt")
+    bot.fit_checker = FitChecker(FitLLM(), "Python student", {"skills": ["Python"]}, min_fit=60)
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    text = telegram.texts()[0]
+    assert "Fit: 72/100 (llm, minimum 60)" in text
+    assert "+ Matched: Python, SQL" in text and "! Needs a car" in text
+    assert "Location: Ottawa, ON" in text and "Deadline:" in text
+    assert result.status is ApplicationStatus.SUBMITTED and len(fake.submitted) == 1

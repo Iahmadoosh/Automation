@@ -11,7 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urljoin
 
-from playwright.sync_api import BrowserContext, Dialog, Locator, Page
+from playwright.sync_api import BrowserContext, Dialog, Locator, Page, Response
 from playwright.sync_api import Error as PlaywrightError
 
 from adapters.browser_utils import click_and_follow, first_visible, goto_with_backoff, settle
@@ -147,6 +147,7 @@ class ApplicationStatus(StrEnum):
     PDF_POSTING = "pdf_posting"
     SKIPPED_NEEDS_REVIEW = "skipped_needs_review"
     SKIPPED_LOW_FIT = "skipped_low_fit"
+    SUBMIT_UNCONFIRMED = "submit_unconfirmed"
     ERROR = "error"
 
 
@@ -189,6 +190,9 @@ class ApplicationResult:
     dialogs: list[str] = field(default_factory=list)
     fit_score: int | None = None
     fit_source: str = ""
+    fit_reasons: list[str] = field(default_factory=list)
+    fit_red_flags: list[str] = field(default_factory=list)
+    min_fit: int | None = None
     approval: Approval | None = None
     term: str = ""
 
@@ -266,6 +270,7 @@ class UOttawaCoopApplier:
         self._last_http_status: int | None = None
         self._dialogs: list[str] = []
         self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
+        self.on_progress: Callable[[], None] | None = None  # e.g. keeps the run lock fresh
         # Never let a portal confirm() submit anything on our behalf.
         context.on("page", lambda p: p.on("dialog", self._dismiss_dialog))
         page.on("dialog", self._dismiss_dialog)
@@ -521,17 +526,51 @@ class UOttawaCoopApplier:
             result.status = ApplicationStatus.SKIPPED_NEEDS_REVIEW if review else ApplicationStatus.DECLINED
             result.reason = result.approval.reason or result.reason
             return result
-        submit.click()
-        settle(form_page)
+        sso_redirected = False
+
+        def _watch_response(resp: Response) -> None:
+            nonlocal sso_redirected
+            if (
+                resp.request.is_navigation_request()
+                and resp.request.frame == form_page.main_frame
+                and (
+                    self.navigator.is_sso_url(resp.url)
+                    or self.navigator.is_sso_url(resp.headers.get("location", ""))
+                )
+            ):
+                sso_redirected = True
+
+        form_page.on("response", _watch_response)
+        clicked = False
+        try:
+            try:
+                # Wait for the post-submit navigation (and any 302 redirect) to finish before checking.
+                with form_page.expect_navigation(wait_until="load", timeout=5000):
+                    submit.click()
+                    clicked = True
+            except PlaywrightError:
+                if not clicked:
+                    raise
+            settle(form_page)
+        finally:
+            form_page.remove_listener("response", _watch_response)
         self.throttle.pause(2)
-        confirmed = re.search(
-            self.selectors.already_applied_regex, form_page.inner_text("body"), re.IGNORECASE
-        )
-        if not confirmed and form_page.locator(self.selectors.submit_button).first.is_visible():
+        # Unconfirmed submits are never recorded as applied, so they're retried and shown to you.
+        if sso_redirected or self.navigator.on_sso(form_page):
+            result.status = ApplicationStatus.SUBMIT_UNCONFIRMED
+            result.reason = "session expired after Submit"
+            result.screenshot = self._screenshot(form_page, posting, "submit-unconfirmed")
+            return result
+        if form_page.locator(self.selectors.submit_button).first.is_visible():
             # e.g. "This field is required" kept the form open: not applied, don't record it.
             result.status = ApplicationStatus.ERROR
             result.reason = "form still open after Submit (validation error?); check the screenshot"
             result.screenshot = self._screenshot(form_page, posting, "submit-failed")
+            return result
+        if not re.search(self.selectors.submitted_regex, form_page.inner_text("body"), re.IGNORECASE):
+            result.status = ApplicationStatus.SUBMIT_UNCONFIRMED
+            result.reason = "no confirmation text on the page after Submit"
+            result.screenshot = self._screenshot(form_page, posting, "submit-unconfirmed")
             return result
         result.status = ApplicationStatus.SUBMITTED
         result.screenshot = self._screenshot(form_page, posting, "submitted")
@@ -588,6 +627,8 @@ class UOttawaCoopApplier:
         fit = self.fit_checker.evaluate(posting)
         result.fit_score = fit.score
         result.fit_source = fit.source
+        result.fit_reasons, result.fit_red_flags = list(fit.reasons), list(fit.red_flags)
+        result.min_fit = self.fit_checker.min_fit
         detail = "; ".join(fit.red_flags or fit.reasons)
         print(f"  Fit: {fit.score}/100 ({fit.source}){': ' + detail if detail else ''}")
         if fit.blocked_by:
@@ -671,6 +712,8 @@ class UOttawaCoopApplier:
                 f"\n[{prefix}{group}] {card.title} @ {card.organization or '?'} "
                 f"({card.location or 'location n/a'})"
             )
+            if self.on_progress is not None:
+                self.on_progress()
             result = self._process_card(group, card, state, term=term, **mode)
             print(f"  -> {result.status.value}{': ' + result.reason if result.reason else ''}")
             self.results.append(result)

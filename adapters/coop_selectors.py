@@ -42,6 +42,11 @@ class CoopSelectors:
         'button:text-matches("^soumettre", "i")'
     )
     already_applied_regex: str = r"already applied|application (was )?submitted|vous avez déjà postulé"
+    # Text that proves the portal accepted a Submit; without it the result is submit_unconfirmed.
+    submitted_regex: str = (
+        r"thank you|application (has been |was )?(submitted|received)|successfully (submitted|applied)"
+        r"|already applied|merci|candidature (a été )?(soumise|reçue|envoyée)|vous avez déjà postulé"
+    )
     # Hosts that mean the session bounced back to SSO.
     login_hosts: tuple[str, ...] = ("login.microsoftonline.com", "login.live.com")
 

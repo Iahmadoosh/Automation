@@ -102,6 +102,8 @@ def build_summary(coop_log_dir: Path, outreach_dir: Path, day: date, deadline_da
                     summary.needs_you.append(f"{job}: PDF posting, apply by its instructions")
                 elif status == "skipped_needs_review":
                     summary.needs_you.append(f"{job}: {entry.get('reason') or 'needs your review'}"[:160])
+                elif status == "submit_unconfirmed":
+                    summary.needs_you.append(f"{job}: check on the portal whether it went through"[:160])
                 required = [m for m in entry.get("manual", []) if m.get("required")]
                 if required and status in ("dry_run_complete", "declined_at_confirmation"):
                     fields = ", ".join(m.get("label", "?")[:40] for m in required[:3])
@@ -125,6 +127,7 @@ _STATUS_LABELS = (
     ("declined_at_confirmation", "You declined at confirmation"),
     ("skipped_needs_review", "Skipped, needs your review"),
     ("skipped_low_fit", "Skipped, low fit"),
+    ("submit_unconfirmed", "Submitted but not confirmed, check the portal"),
     ("previewed", "Previewed"),
     ("already_applied", "Already applied"),
     ("no_application_form", "No application form"),

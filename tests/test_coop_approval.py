@@ -104,7 +104,18 @@ def test_required_field_is_never_offered_for_approval():
 
 
 def test_approval_text_includes_term():
-    from adapters.coop_approval import approval_text
-
     text = approval_text(result(term="2026, Fall"))
     assert "Term: 2026, Fall" in text
+
+
+def test_approval_text_explains_fit_with_reasons_flags_and_threshold():
+    r = result(
+        fit_source="keywords",
+        min_fit=60,
+        fit_reasons=["Matched tech: python, sql", "Unmatched posting tech: kubernetes"],
+        fit_red_flags=["Requires security clearance"],
+    )
+    text = approval_text(r)
+    assert "Fit: 80/100 (keywords, minimum 60)" in text
+    assert "+ Matched tech: python, sql" in text and "+ Unmatched posting tech: kubernetes" in text
+    assert "! Requires security clearance" in text

@@ -29,6 +29,7 @@ from adapters.uottawa_coop import (
     ENUMERATE_FIELDS_JS,
     EXTRACT_POSTING_JS,
     ApplicationResult,
+    ApplicationStatus,
     Approval,
     UOttawaCoopApplier,
 )
@@ -41,7 +42,7 @@ from core.errors import (
     RunLockedError,
     SessionExpiredError,
 )
-from core.lock import run_lock
+from core.lock import refresh_lock, run_lock
 from core.notify import TelegramNotifier, load_notifier
 from core.summary import build_summary, format_messages
 from engine.cv import CvMaker, load_master
@@ -256,8 +257,10 @@ def _run(
 ) -> int:
     """The run itself, under the run lock. Whole-run failures alert your phone when Telegram is set up."""
     finished = False
+    lock = settings.log_dir / "run.lock"
     try:
-        with run_lock(settings.log_dir / "run.lock"):
+        with run_lock(lock):
+            bot.on_progress = lambda: refresh_lock(lock)
             bot.run(
                 dry_run=label != "live",
                 max_applications=args.max or settings.max_applications,
@@ -300,6 +303,10 @@ def _run(
     counts = Counter(r.status.value for r in bot.results)
     lines = [f"Co-op {label} run finished: {len(bot.results)} listing(s)."]
     lines += [f"{status}: {n}" for status, n in counts.most_common()]
+    unconfirmed = [r for r in bot.results if r.status is ApplicationStatus.SUBMIT_UNCONFIRMED]
+    if unconfirmed:
+        lines += ["", "Submitted but not confirmed, check these on the portal:"]
+        lines += [f"- {r.title} @ {r.company or '?'}" for r in unconfirmed]
     _alert(notifier, "\n".join(lines))
     return 0
 
@@ -348,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
                 "dry": "DRY RUN: forms are filled, nothing is submitted.",
             }[label]
         )
+        min_fit = args.min_fit if args.min_fit is not None else settings.min_fit
+        print(f"Minimum fit score: {min_fit}/100 (lower-scoring postings are skipped)")
         print("=" * 60)
 
     resume = load_resume(settings.resume_candidates)  # parsed once, cached for every answer
@@ -355,7 +364,6 @@ def main(argv: list[str] | None = None) -> int:
     answerer = ScreeningAnswerer(llm, resume.for_prompt(), profile, settings.llm_answer_timeout)
     fit_checker = None
     if args.command == "run":
-        min_fit = args.min_fit if args.min_fit is not None else settings.min_fit
         fit_checker = FitChecker(
             llm,
             resume.for_prompt(),
