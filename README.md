@@ -47,6 +47,7 @@ adapters/
                         sidebar filters, job-card scraping
   uottawa_coop.py       UOttawaCoopApplier: Ottawa-first loop, intermediary pages, form filling,
                         submit gate, search-expansion prompt
+  coop_approval.py      TelegramApprover (phone buttons) and strict auto-approve policy
   browser_utils.py      first_visible / click_and_follow (popup, tab or same page) / backoff goto
   coop_parsing.py       Pure rules: cards, location grouping, filter option matching, field plans
   coop_selectors.py     Optional selector overrides (tried before built-in fallbacks)
@@ -61,7 +62,8 @@ engine/
 core/
   config.py             .env -> frozen settings
   throttle.py           Jittered pauses, per-application rate limit, exponential backoff
-  notify.py             Telegram bot messages to your phone
+  notify.py             Telegram bot messages, inline buttons, documents and long polling
+  lock.py               Run lock preventing overlapping coop.py runs (stale after 3 h)
   summary.py            Daily summary built from the run logs
   errors.py             ConfigError / SessionExpiredError / IndexLoginError / LayoutChangedError / NotifyError
 ```
@@ -241,7 +243,22 @@ Register-ScheduledTask -TaskName "Job hunt summary" -Action $sumAction -Trigger 
 ```
 
 `-StartWhenAvailable` runs a missed task as soon as your PC is awake. Two overlapping runs cannot
-collide (a lock file protects each run and expires automatically after 3 hours if a run crashes).
+collide: a run lock (`logs/coop/run.lock`) prevents concurrent runs and expires automatically after
+3 hours if a previous run crashed.
+
+**Unattended & approval modes:**
+- `--unattended` forces headless mode, disables all terminal prompts (requires `--expand yes` or
+  `--expand no`), and defaults to `--approve phone`.
+- `--approve terminal` (default for interactive runs) asks in the terminal before each Submit.
+- `--approve phone` sends the tailored CV, pre-submit screenshot, fit score, and answers to Telegram
+  with **Approve** / **Skip** buttons, waiting up to `APPROVAL_TIMEOUT_MIN` minutes (default `30`;
+  timeout or Telegram errors skip safely).
+- `--approve auto` submits only when no field needs you, no portal dialog was dismissed, and the
+  posting passed fit scoring; anything else becomes `skipped_needs_review`.
+
+**Exit codes (`coop.py`):** `0` success, `2` configuration error, `3` session expired or IndEX login
+failed, `4` portal layout changed, `5` notification error, `6` another run is already in progress
+(run lock held).
 
 **MFA limit:** Microsoft SSO and Duo/Authenticator MFA are never automated. Whenever your saved
 login in `data/coop_auth.json` expires, the unattended run detects the sign-in redirect, stops

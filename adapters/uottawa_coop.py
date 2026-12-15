@@ -34,6 +34,7 @@ from core.config import CoopSettings
 from core.errors import IndexLoginError, LayoutChangedError, SessionExpiredError
 from core.throttle import RateLimiter, Throttle
 from engine.cv import CvMaker, JobPosting
+from engine.fit import FitChecker
 from engine.screening import JobContext, ScreeningAnswerer, ScreeningQuestion
 
 MAX_FORM_STEPS = 8
@@ -143,6 +144,7 @@ class ApplicationStatus(StrEnum):
     NO_APPLY_BUTTON = "no_application_form"
     PDF_POSTING = "pdf_posting"
     SKIPPED_NEEDS_REVIEW = "skipped_needs_review"
+    SKIPPED_LOW_FIT = "skipped_low_fit"
     ERROR = "error"
 
 
@@ -184,6 +186,7 @@ class ApplicationResult:
     cv_path: str = ""
     dialogs: list[str] = field(default_factory=list)
     fit_score: int | None = None
+    fit_source: str = ""
     approval: Approval | None = None
 
     @classmethod
@@ -234,6 +237,7 @@ class UOttawaCoopApplier:
         interactive: bool = True,
         cv_maker: CvMaker | None = None,
         approver: Callable[[ApplicationResult], Approval] | None = None,
+        fit_checker: FitChecker | None = None,
     ) -> None:
         self.context = context
         self.page = page
@@ -244,6 +248,7 @@ class UOttawaCoopApplier:
         self.confirm = confirm or _ask_yes_no
         self.cv_maker = cv_maker
         self.approver = approver  # replaces the terminal prompt (phone / auto policy)
+        self.fit_checker = fit_checker
         self.throttle = Throttle(settings.min_delay, settings.max_delay)
         self.rate_limiter = RateLimiter(settings.seconds_between_applications)
         self.documents = DocumentPrefs(
@@ -566,6 +571,26 @@ class UOttawaCoopApplier:
         note = f" ({len(out.warnings)} warning(s) in report.json)" if out.warnings else ""
         print(f"  Tailored CV: {result.cv_path}{note}")
 
+    def _check_fit(self, posting: Posting, result: ApplicationResult) -> bool:
+        """Score posting fit before form filling. Returns False when skipped for low fit or blocklist."""
+        if self.fit_checker is None:
+            return True
+        fit = self.fit_checker.evaluate(posting)
+        result.fit_score = fit.score
+        result.fit_source = fit.source
+        detail = "; ".join(fit.red_flags or fit.reasons)
+        print(f"  Fit: {fit.score}/100 ({fit.source}){': ' + detail if detail else ''}")
+        if fit.blocked_by:
+            result.status = ApplicationStatus.SKIPPED_LOW_FIT
+            result.reason = fit.blocked_by
+            return False
+        if fit.score < self.fit_checker.min_fit:
+            result.status = ApplicationStatus.SKIPPED_LOW_FIT
+            suffix = f" ({detail})" if detail else ""
+            result.reason = f"fit score {fit.score} < {self.fit_checker.min_fit}{suffix}"
+            return False
+        return True
+
     def _process_card(
         self, group: str, card: JobCard, state: _RunState, *, dry_run: bool, auto_confirm: bool, preview: bool
     ) -> ApplicationResult:
@@ -579,6 +604,8 @@ class UOttawaCoopApplier:
             work = self._open_card(card)
             posting = self.read_posting(work, card)
             result.job_id, result.deadline = posting.job_id, posting.deadline
+            if not self._check_fit(posting, result):
+                return result
             self._make_cv(posting, result)
             if preview:
                 result.status = ApplicationStatus.PREVIEW

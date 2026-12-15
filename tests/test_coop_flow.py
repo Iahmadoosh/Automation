@@ -19,6 +19,7 @@ from adapters.uottawa_coop import ApplicationStatus, UOttawaCoopApplier
 from core.config import CoopSettings
 from core.errors import IndexLoginError
 from core.notify import TelegramNotifier
+from engine.fit import FitChecker
 from engine.screening import ScreeningAnswerer
 from tests.fake_telegram import CHAT, TOKEN, FakeTelegram
 
@@ -345,3 +346,53 @@ def test_auto_confirm_still_prompts_when_required_field_unanswered(portal):
 
     assert any(item.required for item in results[0].manual)
     assert len(bot.prompts) == 1 and "Submit" in bot.prompts[0]
+
+
+def test_low_fit_skips_before_form_filling_and_cv_generation(portal, tmp_path):
+    from engine.cv import CvMaker, parse_master
+
+    class LowFitLLM:
+        name = "fake-low"
+
+        def query(self, system_prompt: str, user_input: str, timeout: float = 60) -> str:
+            return '{"score": 35, "reasons": ["Unrelated stack"], "red_flags": ["Senior role"]}'
+
+    bot, fake = portal
+    master = parse_master({"name": "Jane", "projects": [{"name": "Bot", "bullets": ["Built a bot"]}]})
+    bot.cv_maker = CvMaker(master, None, tmp_path / "cvs", lambda html, p: p.write_bytes(b"%PDF") and 1)
+    bot.fit_checker = FitChecker(LowFitLLM(), "Python student", {"skills": ["Python"]}, min_fit=60)
+
+    results = {r.title: r for r in bot.run(dry_run=False, max_applications=10, expand="no")}
+    low = results["Software Developer Intern"]
+    assert low.status is ApplicationStatus.SKIPPED_LOW_FIT
+    assert low.fit_score == 35 and low.fit_source == "llm"
+    assert "35 < 60" in low.reason
+    assert low.answers == {} and low.cv_path == ""
+    assert fake.submitted == []
+    assert not (tmp_path / "cvs").exists()
+
+
+def test_fit_checker_populates_score_for_phone_approval_and_auto_approve(portal):
+    class HighFitLLM:
+        name = "fake-high"
+
+        def query(self, system_prompt: str, user_input: str, timeout: float = 60) -> str:
+            return '{"score": 88, "reasons": ["Strong Python match"], "red_flags": []}'
+
+    bot, fake = portal
+    bot.fit_checker = FitChecker(HighFitLLM(), "Python student", {"skills": ["Python"]}, min_fit=60)
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    phone_result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert phone_result.status is ApplicationStatus.SUBMITTED
+    assert phone_result.fit_score == 88 and phone_result.fit_source == "llm"
+    assert "Fit: 88/100" in telegram.texts()[0]
+
+    # Reset applied log so auto-approve can also submit cleanly using the real FitChecker.
+    bot.settings.applied_log_path.unlink(missing_ok=True)
+    bot.approver = auto_approve
+    auto_result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert auto_result.status is ApplicationStatus.SUBMITTED
+    assert auto_result.fit_score == 88 and auto_result.approval.by == "auto"
+    assert len(fake.submitted) == 2

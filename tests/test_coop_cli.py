@@ -45,3 +45,11 @@ def test_phone_approval_needs_telegram():
     with pytest.raises(coop.ConfigError, match="TELEGRAM_BOT_TOKEN"):
         coop._make_approver("phone", None)
     assert coop._make_approver("terminal", None) is None
+
+
+def test_min_fit_cli_override_and_bounds():
+    assert coop._parse_args(["run", "--min-fit", "75"]).min_fit == 75
+    assert coop._parse_args(["run"]).min_fit is None
+    with pytest.raises(SystemExit) as exit_:
+        coop._parse_args(["run", "--min-fit", "150"])
+    assert exit_.value.code == 2

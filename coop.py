@@ -45,6 +45,7 @@ from core.lock import run_lock
 from core.notify import TelegramNotifier, load_notifier
 from core.summary import build_summary, format_messages
 from engine.cv import CvMaker, load_master
+from engine.fit import FitChecker
 from engine.llm import LocalLLM, make_llm
 from engine.resume import load_resume
 from engine.screening import ScreeningAnswerer
@@ -91,6 +92,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Live mode: who approves each submit: terminal (default), phone (Telegram buttons; the "
         "default with --unattended), or auto (only fully answered forms; the rest are skipped for review)",
     )
+    run.add_argument(
+        "--min-fit",
+        type=int,
+        default=None,
+        help="Minimum fit score 0-100 to apply (default COOP_MIN_FIT)",
+    )
 
     summary = sub.add_parser("summary", help="Send the day's job-hunt summary to your phone (Telegram)")
     summary.add_argument(
@@ -105,6 +112,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error("--unattended needs --expand yes or --expand no (nobody is there to answer)")
         if args.unattended and args.approve == "terminal":
             parser.error("--unattended can't use --approve terminal; use phone or auto")
+        if args.min_fit is not None and not 0 <= args.min_fit <= 100:
+            parser.error("--min-fit must be between 0 and 100")
     return args
 
 
@@ -227,14 +236,14 @@ def _approval_timeout_min() -> float:
 
 
 def _make_approver(
-    approve: str, notifier: TelegramNotifier | None
+    approve: str, notifier: TelegramNotifier | None, timeout_min: float | None = None
 ) -> Callable[[ApplicationResult], Approval] | None:
     if approve == "auto":
         return auto_approve
     if approve == "phone":
         if notifier is None:
             raise ConfigError("--approve phone needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.")
-        return TelegramApprover(notifier, _approval_timeout_min())
+        return TelegramApprover(notifier, _approval_timeout_min() if timeout_min is None else timeout_min)
     return None
 
 
@@ -302,7 +311,11 @@ def main(argv: list[str] | None = None) -> int:
             return _notify_test()
         if args.command == "run":
             notifier = load_notifier()
-        approver = _make_approver(args.approve, notifier) if getattr(args, "live", False) else None
+        approver = (
+            _make_approver(args.approve, notifier, settings.approval_timeout_min)
+            if getattr(args, "live", False)
+            else None
+        )
         selectors = load_selectors(settings.selectors_path)
         profile = load_profile(settings.profile_path)
         cv_parts = None
@@ -335,6 +348,19 @@ def main(argv: list[str] | None = None) -> int:
     resume = load_resume(settings.resume_candidates)  # parsed once, cached for every answer
     llm = LocalLLM(settings.llm_endpoint, settings.llm_model)
     answerer = ScreeningAnswerer(llm, resume.for_prompt(), profile, settings.llm_answer_timeout)
+    fit_checker = None
+    if args.command == "run":
+        min_fit = args.min_fit if args.min_fit is not None else settings.min_fit
+        fit_checker = FitChecker(
+            llm,
+            resume.for_prompt(),
+            profile,
+            min_fit=min_fit,
+            allow_companies=settings.allow_companies,
+            block_companies=settings.block_companies,
+            block_keywords=settings.block_keywords,
+            timeout=settings.llm_answer_timeout,
+        )
 
     with sync_playwright() as p:
         headless = (settings.headless or unattended) and args.command == "run"
@@ -361,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             interactive=not headless,
             cv_maker=cv_maker,
             approver=approver,
+            fit_checker=fit_checker,
         )
         try:
             if args.command == "login":
