@@ -262,9 +262,11 @@ class CvSettings:
     gemini_api_key: str = field(repr=False)
     gemini_model: str
     max_projects: int
+    style: str = "classic"  # one of CV_STYLES
 
 
 CV_PROVIDERS = ("local", "gemini", "none")
+CV_STYLES = ("classic", "modern")
 
 
 def load_cv_settings(env_file: Path | None = None) -> CvSettings:
@@ -275,6 +277,9 @@ def load_cv_settings(env_file: Path | None = None) -> CvSettings:
     api_key = _env_str("GEMINI_API_KEY")
     if provider == "gemini" and not api_key:
         raise ConfigError("CV_PROVIDER=gemini needs GEMINI_API_KEY (free key at aistudio.google.com).")
+    style = (_env_str("CV_STYLE") or "classic").lower()
+    if style not in CV_STYLES:
+        raise ConfigError(f"CV_STYLE must be one of {', '.join(CV_STYLES)}, got {style!r}.")
     return CvSettings(
         master_path=_env_path("MASTER_RESUME_PATH", BASE_DIR / "data" / "master_resume.yaml"),
         out_dir=_env_path("CV_OUTPUT_DIR", BASE_DIR / "output" / "cvs"),
@@ -284,4 +289,5 @@ def load_cv_settings(env_file: Path | None = None) -> CvSettings:
         gemini_api_key=api_key,
         gemini_model=_env_str("GEMINI_MODEL", "gemini-2.5-flash"),
         max_projects=int(_env_number("CV_MAX_PROJECTS", 3, int)),
+        style=style,
     )
