@@ -20,3 +20,7 @@ class LayoutChangedError(AutomationError):
 
 class NotifyError(AutomationError):
     """A phone notification could not be sent (bad token/chat id, or no network)."""
+
+
+class RunLockedError(AutomationError):
+    """Another co-op run holds the run lock."""

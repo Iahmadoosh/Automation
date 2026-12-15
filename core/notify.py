@@ -3,8 +3,10 @@
 Set TELEGRAM_BOT_TOKEN (from @BotFather) and TELEGRAM_CHAT_ID in .env.
 """
 
+import json
 import os
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 import requests
 
@@ -12,7 +14,7 @@ from core.errors import NotifyError
 
 # Telegram rejects messages over 4096 characters; leave room for safety.
 MAX_MESSAGE_CHARS = 4000
-API_URL = "https://api.telegram.org/bot{token}/sendMessage"
+API_URL = "https://api.telegram.org/bot{token}/{method}"
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
@@ -37,18 +39,21 @@ class TelegramNotifier:
         chat_id: str,
         post: Callable[..., requests.Response] = requests.post,
         timeout: float = 20,
+        get: Callable[..., requests.Response] = requests.get,
     ) -> None:
         self._token = token
         self.chat_id = chat_id
         self._post = post
+        self._get = get
         self.timeout = timeout
+        self._offset = 0
 
-    def _send_one(self, text: str) -> None:
+    def _call(self, method: str, timeout: float | None = None, **kwargs: object) -> object:
+        """POST (or GET for getUpdates) one Bot API method; returns its "result"."""
+        send = self._get if method == "getUpdates" else self._post
         try:
-            response = self._post(
-                API_URL.format(token=self._token),
-                json={"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True},
-                timeout=self.timeout,
+            response = send(
+                API_URL.format(token=self._token, method=method), timeout=timeout or self.timeout, **kwargs
             )
         except requests.RequestException as exc:
             # The request URL contains the token, so never echo the raw exception.
@@ -65,6 +70,14 @@ class TelegramNotifier:
                 403: " You blocked the bot or never pressed Start in its chat.",
             }.get(response.status_code, "")
             raise NotifyError(f"Telegram returned HTTP {response.status_code} {detail}.{hint}".strip())
+        try:
+            return response.json().get("result")
+        except ValueError:
+            raise NotifyError("Telegram sent a reply that isn't JSON.") from None
+
+    def _send_one(self, text: str, **extra: object) -> object:
+        body = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True, **extra}
+        return self._call("sendMessage", json=body)
 
     def send(self, messages: Sequence[str]) -> int:
         """Send each message (splitting long ones). Returns the number of Telegram messages sent."""
@@ -74,6 +87,59 @@ class TelegramNotifier:
                 self._send_one(chunk)
                 sent += 1
         return sent
+
+    def send_buttons(self, text: str, buttons: Sequence[tuple[str, str]]) -> int:
+        """One message (cut to the limit) with a row of (label, callback data) buttons. Returns its id."""
+        if len(text) > MAX_MESSAGE_CHARS:
+            text = text[: MAX_MESSAGE_CHARS - 3] + "..."
+        keyboard = [[{"text": label, "callback_data": data} for label, data in buttons]]
+        result = self._send_one(text, reply_markup={"inline_keyboard": keyboard})
+        if not isinstance(result, dict) or "message_id" not in result:
+            raise NotifyError("Telegram did not return the sent message.")
+        return int(result["message_id"])
+
+    def send_document(self, path: Path, caption: str = "") -> None:
+        with open(path, "rb") as fh:
+            self._call(
+                "sendDocument",
+                data={"chat_id": self.chat_id, "caption": caption[:1000]},
+                files={"document": (path.name, fh)},
+                timeout=max(self.timeout, 60),
+            )
+
+    def edit_message(self, message_id: int, text: str) -> None:
+        """Replace a message's text; this also removes its buttons."""
+        if len(text) > MAX_MESSAGE_CHARS:
+            text = text[: MAX_MESSAGE_CHARS - 3] + "..."
+        self._call("editMessageText", json={"chat_id": self.chat_id, "message_id": message_id, "text": text})
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        self._call("answerCallbackQuery", json={"callback_query_id": callback_id, "text": text})
+
+    def poll_callbacks(self, wait_s: int) -> list[dict]:
+        """Long-poll for button presses. Only presses in TELEGRAM_CHAT_ID are returned; the rest are
+        consumed and ignored so a stranger who finds the bot can never approve anything."""
+        updates = self._call(
+            "getUpdates",
+            params={
+                "offset": self._offset,
+                "timeout": wait_s,
+                "allowed_updates": json.dumps(["callback_query"]),
+            },
+            timeout=wait_s + 15,
+        )
+        presses = []
+        for update in updates if isinstance(updates, list) else []:
+            self._offset = max(self._offset, int(update.get("update_id", 0)) + 1)
+            query = update.get("callback_query") or {}
+            chat = (query.get("message") or {}).get("chat") or {}
+            if (
+                query
+                and str(chat.get("id")) == self.chat_id
+                and str(query.get("from", {}).get("id")) == self.chat_id
+            ):
+                presses.append(query)
+        return presses
 
 
 def load_notifier() -> TelegramNotifier | None:

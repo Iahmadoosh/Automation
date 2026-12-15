@@ -142,6 +142,7 @@ class ApplicationStatus(StrEnum):
     ALREADY_APPLIED = "already_applied"
     NO_APPLY_BUTTON = "no_application_form"
     PDF_POSTING = "pdf_posting"
+    SKIPPED_NEEDS_REVIEW = "skipped_needs_review"
     ERROR = "error"
 
 
@@ -150,6 +151,21 @@ class ManualItem:
     label: str
     note: str
     required: bool
+
+
+@dataclass(frozen=True)
+class Approval:
+    """Who decided a submit, and when. needs_review: refused because something is uncertain."""
+
+    approved: bool
+    by: str
+    at: str
+    reason: str = ""
+    needs_review: bool = False
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
 
 
 @dataclass
@@ -166,6 +182,9 @@ class ApplicationResult:
     manual: list[ManualItem] = field(default_factory=list)
     screenshot: str = ""
     cv_path: str = ""
+    dialogs: list[str] = field(default_factory=list)
+    fit_score: int | None = None
+    approval: Approval | None = None
 
     @classmethod
     def for_card(cls, group: str, card: JobCard, status: ApplicationStatus, **kwargs) -> "ApplicationResult":
@@ -214,6 +233,7 @@ class UOttawaCoopApplier:
         confirm: Callable[[str], bool] | None = None,
         interactive: bool = True,
         cv_maker: CvMaker | None = None,
+        approver: Callable[[ApplicationResult], Approval] | None = None,
     ) -> None:
         self.context = context
         self.page = page
@@ -223,6 +243,7 @@ class UOttawaCoopApplier:
         self.answerer = answerer
         self.confirm = confirm or _ask_yes_no
         self.cv_maker = cv_maker
+        self.approver = approver  # replaces the terminal prompt (phone / auto policy)
         self.throttle = Throttle(settings.min_delay, settings.max_delay)
         self.rate_limiter = RateLimiter(settings.seconds_between_applications)
         self.documents = DocumentPrefs(
@@ -425,18 +446,20 @@ class UOttawaCoopApplier:
             return ""
         return f"{base}.png"
 
-    def _confirm_submit(self, result: ApplicationResult, auto_confirm: bool) -> bool:
+    def _confirm_submit(self, result: ApplicationResult, auto_confirm: bool) -> Approval:
         print(f"\n  Ready to submit: {result.title} @ {result.company} (deadline {result.deadline or 'n/a'})")
         for label, answer in result.answers.items():
             print(f"    Q: {label[:90]}\n    A: {answer[:300]}{'...' if len(answer) > 300 else ''}")
         for item in result.manual:
             flag = "REQUIRED" if item.required else "optional"
             print(f"    [needs you, {flag}] {item.label[:80]} - {item.note}")
+        if self.approver is not None:
+            return self.approver(result)
         if auto_confirm and not any(item.required for item in result.manual):
-            return True
+            return Approval(True, "terminal --yes", now_iso())
         if result.manual:
             print("  Fix the fields above in the browser window before confirming.")
-        return self.confirm("  Submit this application? [y/N]: ")
+        return Approval(self.confirm("  Submit this application? [y/N]: "), "terminal", now_iso())
 
     def apply(
         self, page: Page, posting: Posting, result: ApplicationResult, *, dry_run: bool, auto_confirm: bool
@@ -469,6 +492,7 @@ class UOttawaCoopApplier:
         else:
             raise LayoutChangedError(f"Application form exceeded {MAX_FORM_STEPS} steps.")
         if self._dialogs:
+            result.dialogs = list(self._dialogs)
             result.reason = f"portal dialog(s) dismissed: {'; '.join(self._dialogs)}"
 
         if dry_run:
@@ -477,8 +501,11 @@ class UOttawaCoopApplier:
             return result
 
         result.screenshot = self._screenshot(form_page, posting, "pre-submit")
-        if not self._confirm_submit(result, auto_confirm):
-            result.status = ApplicationStatus.DECLINED
+        result.approval = self._confirm_submit(result, auto_confirm)
+        if not result.approval.approved:
+            review = result.approval.needs_review
+            result.status = ApplicationStatus.SKIPPED_NEEDS_REVIEW if review else ApplicationStatus.DECLINED
+            result.reason = result.approval.reason or result.reason
             return result
         submit.click()
         settle(form_page)

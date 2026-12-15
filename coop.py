@@ -5,24 +5,31 @@ python coop.py inspect [URL]          # snapshot pages to calibrate selectors
 python coop.py run --preview          # filters + listings + posting pages only; no Apply clicks
 python coop.py run                    # dry run (default): fill forms, stop before Submit
 python coop.py run --live             # submit, with a confirmation per application
+python coop.py run --unattended --live --expand yes   # headless; approve each submit on your phone
 python coop.py summary                # send today's summary to your phone (Telegram)
 python coop.py notify-test            # send a test message to check the Telegram setup
 """
 
 import argparse
 import json
+import os
+import re
 import sys
+from collections import Counter
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 
 from playwright.sync_api import Page, sync_playwright
 
+from adapters.coop_approval import TelegramApprover, auto_approve
 from adapters.coop_selectors import load_selectors
 from adapters.cv_pdf import make_pdf_renderer
 from adapters.uottawa_coop import (
     ENUMERATE_FIELDS_JS,
     EXTRACT_POSTING_JS,
     ApplicationResult,
+    Approval,
     UOttawaCoopApplier,
 )
 from core.config import CoopSettings, load_coop_settings, load_cv_settings, load_profile
@@ -31,9 +38,11 @@ from core.errors import (
     IndexLoginError,
     LayoutChangedError,
     NotifyError,
+    RunLockedError,
     SessionExpiredError,
 )
-from core.notify import load_notifier
+from core.lock import run_lock
+from core.notify import TelegramNotifier, load_notifier
 from core.summary import build_summary, format_messages
 from engine.cv import CvMaker, load_master
 from engine.llm import LocalLLM, make_llm
@@ -71,6 +80,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="Live mode: skip the per-application prompt when no required field needs you",
     )
+    run.add_argument(
+        "--unattended",
+        action="store_true",
+        help="Headless and never prompts (needs --expand yes|no); submits only with --approve phone|auto",
+    )
+    run.add_argument(
+        "--approve",
+        choices=("terminal", "phone", "auto"),
+        help="Live mode: who approves each submit: terminal (default), phone (Telegram buttons; the "
+        "default with --unattended), or auto (only fully answered forms; the rest are skipped for review)",
+    )
 
     summary = sub.add_parser("summary", help="Send the day's job-hunt summary to your phone (Telegram)")
     summary.add_argument(
@@ -78,7 +98,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     summary.add_argument("--print", action="store_true", help="Print the summary instead of sending it")
     sub.add_parser("notify-test", help="Send a test message to check the Telegram setup")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        args.approve = args.approve or ("phone" if args.unattended else "terminal")
+        if args.unattended and args.expand == "ask":
+            parser.error("--unattended needs --expand yes or --expand no (nobody is there to answer)")
+        if args.unattended and args.approve == "terminal":
+            parser.error("--unattended can't use --approve terminal; use phone or auto")
+    return args
 
 
 def _snapshot(page: Page, out_dir: Path, n: int) -> None:
@@ -158,8 +185,114 @@ def _notify_test() -> int:
     return 0
 
 
+_EVIDENCE = re.compile(r"\s*Evidence:\s*(\S+)")
+_URL_TAIL = re.compile(r"(https?://[^\s?#]+)[?#]\S*")
+
+
+def _short_reason(exc: BaseException, secret: str = "") -> str:
+    """One line for a phone alert: no query strings (SSO tokens), no password, no evidence path."""
+    lines = str(exc).strip().splitlines()
+    text = _URL_TAIL.sub(r"\1", _EVIDENCE.sub("", lines[0] if lines else ""))
+    if secret:
+        text = text.replace(secret, "***")
+    return (text or type(exc).__name__)[:200]
+
+
+def _evidence(exc: BaseException) -> str:
+    match = _EVIDENCE.search(str(exc))
+    return match[1] if match else ""
+
+
+def _alert(notifier: TelegramNotifier | None, text: str, screenshot: str = "") -> None:
+    """Best-effort phone alert: a Telegram failure is printed and never hides the original problem."""
+    if notifier is None:
+        return
+    try:
+        notifier.send([text])
+        if screenshot and Path(screenshot).is_file():
+            notifier.send_document(Path(screenshot), "Screenshot")
+    except NotifyError as exc:
+        print(f"(Phone alert not sent: {exc})")
+
+
+def _approval_timeout_min() -> float:
+    raw = os.getenv("APPROVAL_TIMEOUT_MIN", "").strip() or "30"
+    try:
+        minutes = float(raw)
+    except ValueError:
+        raise ConfigError(f"APPROVAL_TIMEOUT_MIN must be a number of minutes, got {raw!r}") from None
+    if minutes <= 0:
+        raise ConfigError("APPROVAL_TIMEOUT_MIN must be more than 0.")
+    return minutes
+
+
+def _make_approver(
+    approve: str, notifier: TelegramNotifier | None
+) -> Callable[[ApplicationResult], Approval] | None:
+    if approve == "auto":
+        return auto_approve
+    if approve == "phone":
+        if notifier is None:
+            raise ConfigError("--approve phone needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.")
+        return TelegramApprover(notifier, _approval_timeout_min())
+    return None
+
+
+def _run(
+    bot: UOttawaCoopApplier,
+    args: argparse.Namespace,
+    settings: CoopSettings,
+    label: str,
+    notifier: TelegramNotifier | None,
+) -> int:
+    """The run itself, under the run lock. Whole-run failures alert your phone when Telegram is set up."""
+    try:
+        with run_lock(settings.log_dir / "run.lock"):
+            results = bot.run(
+                dry_run=label != "live",
+                max_applications=args.max or settings.max_applications,
+                auto_confirm=args.yes,
+                expand=args.expand,
+                preview=label == "preview",
+            )
+            bot.save_session()  # refresh rolling SSO cookies
+            _report(settings, results, label)
+    except RunLockedError as exc:
+        print(f"\nNot started: {exc}")
+        _alert(notifier, f"Co-op run not started: {_short_reason(exc)}")
+        return 6
+    except SessionExpiredError as exc:
+        print(f"\nSession expired: {exc}")
+        _alert(notifier, "Login needed: run `python coop.py login` on your PC.")
+        return 3
+    except IndexLoginError as exc:
+        print(f"\nIndEX login failed: {exc}")
+        _alert(notifier, f"IndEX login failed: {_short_reason(exc, settings.password)}", _evidence(exc))
+        return 3
+    except LayoutChangedError as exc:
+        print(f"\nPortal layout mismatch: {exc}")
+        shot = _evidence(exc) or bot.capture_failure(bot.context.pages[-1], "layout")
+        _alert(
+            notifier,
+            f"Co-op run stopped, portal layout changed: {_short_reason(exc, settings.password)}",
+            shot,
+        )
+        return 4
+    except Exception as exc:  # any crash: alert, then let the traceback through
+        shot = bot.capture_failure(bot.context.pages[-1], "crash") if bot.context.pages else ""
+        reason = f"{type(exc).__name__}: {_short_reason(exc, settings.password)}"
+        _alert(notifier, f"Co-op run crashed: {reason}", shot)
+        raise
+    counts = Counter(r.status.value for r in results)
+    lines = [f"Co-op {label} run finished: {len(results)} listing(s)."]
+    lines += [f"{status}: {n}" for status, n in counts.most_common()]
+    _alert(notifier, "\n".join(lines))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    notifier = None
     try:
         settings = load_coop_settings()
         # Summary and notify-test only read logs and .env, so they don't need a profile.
@@ -167,6 +300,9 @@ def main(argv: list[str] | None = None) -> int:
             return _summary(settings, args.date, args.print)
         if args.command == "notify-test":
             return _notify_test()
+        if args.command == "run":
+            notifier = load_notifier()
+        approver = _make_approver(args.approve, notifier) if getattr(args, "live", False) else None
         selectors = load_selectors(settings.selectors_path)
         profile = load_profile(settings.profile_path)
         cv_parts = None
@@ -175,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             cv_parts = (cv_settings, load_master(cv_settings.master_path), make_llm(cv_settings))
     except ConfigError as exc:
         print(f"Configuration error: {exc}")
+        _alert(notifier, f"Co-op run not started, configuration error: {_short_reason(exc)}")
         return 2
     except NotifyError as exc:
         print(f"Notification failed: {exc}")
@@ -182,12 +319,13 @@ def main(argv: list[str] | None = None) -> int:
 
     live = getattr(args, "live", False)
     preview = getattr(args, "preview", False)
+    unattended = getattr(args, "unattended", False)
     label = "live" if live else "preview" if preview else "dry"
     if args.command == "run":
         print("=" * 60)
         print(
             {
-                "live": "LIVE MODE: applications WILL be submitted (you confirm each one).",
+                "live": f"LIVE MODE: applications WILL be submitted (approval: {args.approve}).",
                 "preview": "PREVIEW: filters + listings + posting pages only. No Apply clicks.",
                 "dry": "DRY RUN: forms are filled, nothing is submitted.",
             }[label]
@@ -199,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     answerer = ScreeningAnswerer(llm, resume.for_prompt(), profile, settings.llm_answer_timeout)
 
     with sync_playwright() as p:
-        headless = settings.headless and args.command == "run"
+        headless = (settings.headless or unattended) and args.command == "run"
         browser = p.chromium.launch(headless=headless, slow_mo=50)
         state = str(settings.auth_path) if settings.auth_path.exists() else None
         context = browser.new_context(storage_state=state, viewport={"width": 1366, "height": 900})
@@ -213,7 +351,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"Tailored CVs on, written by {cv_llm.name if cv_llm else 'keyword matching'}.")
         bot = UOttawaCoopApplier(
-            context, page, settings, selectors, profile, answerer, interactive=not headless, cv_maker=cv_maker
+            context,
+            page,
+            settings,
+            selectors,
+            profile,
+            answerer,
+            confirm=(lambda _: False) if unattended else None,  # never input() when nobody is there
+            interactive=not headless,
+            cv_maker=cv_maker,
+            approver=approver,
         )
         try:
             if args.command == "login":
@@ -222,16 +369,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "inspect":
                 _inspect(page, settings, args.url)
                 return 0
-            results = bot.run(
-                dry_run=not live,
-                max_applications=args.max or settings.max_applications,
-                auto_confirm=args.yes,
-                expand=args.expand,
-                preview=preview,
-            )
-            bot.save_session()  # refresh rolling SSO cookies
-            _report(settings, results, label)
-            return 0
+            return _run(bot, args, settings, label, notifier)
         except SessionExpiredError as exc:
             print(f"\nSession expired: {exc}")
             return 3

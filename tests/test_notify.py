@@ -71,6 +71,21 @@ def test_network_error_hides_token():
     assert err.value.__cause__ is None
 
 
+def test_buttons_return_message_id_and_presses_are_filtered_to_own_chat():
+    from tests.fake_telegram import CHAT, FakeTelegram
+
+    fake = FakeTelegram(answer="approve", stranger_first=True)
+    notifier = TelegramNotifier(TOKEN, CHAT, post=fake.post, get=fake.get)
+    message_id = notifier.send_buttons("x" * 5000, [("Approve", "approve:n1"), ("Skip", "skip:n1")])
+
+    assert message_id == 101
+    assert len(fake.calls[0][1]["text"]) <= 4000
+    presses = notifier.poll_callbacks(0)
+    assert [p["data"] for p in presses] == ["approve:n1"]  # the stranger's press (update 102) is dropped
+    assert notifier._offset == 104  # both updates are acknowledged
+    assert notifier.poll_callbacks(0) == []
+
+
 def test_load_notifier(monkeypatch):
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
