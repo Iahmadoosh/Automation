@@ -48,6 +48,7 @@ adapters/
   uottawa_coop.py       UOttawaCoopApplier: Ottawa-first loop, intermediary pages, form filling,
                         submit gate, search-expansion prompt
   coop_approval.py      TelegramApprover (phone buttons) and strict auto-approve policy
+  workday.py            WorkdayApplier: external ATS prefill, per-site profiles, one-tap approval
   browser_utils.py      first_visible / click_and_follow (popup, tab or same page) / backoff goto
   coop_parsing.py       Pure rules: cards, location grouping, filter option matching, field plans
   coop_selectors.py     Optional selector overrides (tried before built-in fallbacks)
@@ -301,7 +302,7 @@ until then the summary reports 0 connections.
 ```powershell
 python -m pytest
 python -m ruff check .
-python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py engine/resume.py engine/screening.py engine/cv.py engine/llm.py engine/fit.py coop.py cv.py doctor.py tests
+python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py adapters/workday.py engine/resume.py engine/screening.py engine/cv.py engine/llm.py engine/fit.py coop.py cv.py doctor.py tests
 ```
 `tests/test_coop_flow.py` drives the real applier through a fake two-tier portal (dashboard -> IndEX
 popup -> login -> filters -> cards -> intermediary page -> form). It checks Ottawa-first ordering,

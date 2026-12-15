@@ -1,0 +1,404 @@
+"""Unit and end-to-end Playwright tests for Workday / external ATS prefill and approval."""
+
+import json
+import re
+from contextlib import contextmanager
+from itertools import count
+from urllib.parse import urlparse
+
+import pytest
+
+from adapters.coop_approval import TelegramApprover
+from adapters.coop_parsing import is_legal_or_eeo_question, profile_attestation_value
+from adapters.coop_selectors import CoopSelectors
+from adapters.uottawa_coop import ApplicationStatus, UOttawaCoopApplier
+from adapters.workday import detect_workday_blocker, is_external_host, is_workday_url
+from core.config import CoopSettings
+from core.notify import TelegramNotifier
+from core.summary import build_summary, format_messages
+from engine.cv import CvMaker, parse_master
+from engine.fit import FitChecker
+from engine.screening import ScreeningAnswerer
+from tests.fake_telegram import CHAT, TOKEN, FakeTelegram
+from tests.test_coop_flow import DASHBOARD, LOGIN, FakeLLM, board
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+
+# ------------------------------------------------------------------ pure unit tests
+
+
+def test_external_and_workday_host_detection():
+    portal = ("exp.test", "index.test")
+    sso = ("login.microsoftonline.com",)
+    assert not is_external_host("https://index.test/job/1", portal, sso)
+    assert not is_external_host("https://login.microsoftonline.com/oauth2", portal, sso)
+    assert is_external_host("https://acme.wd3.myworkdayjobs.com/en-US/jobs/1", portal, sso)
+    assert is_workday_url("https://acme.wd3.myworkdayjobs.com/en-US/jobs/1")
+    assert not is_workday_url("https://index.test/job/1")
+
+
+def test_workday_blocker_detection():
+    assert detect_workday_blocker("Sign In", "Sign in to apply", has_password_input=True) == "sign_in"
+    assert detect_workday_blocker("Create Account", "Create an account to apply") == "sign_in"
+    assert detect_workday_blocker("Just a moment...", "Verify you are human CAPTCHA") == "captcha"
+    assert (
+        detect_workday_blocker("Verify", "Enter the verification code sent to email") == "email_verification"
+    )
+    assert detect_workday_blocker("Expired", "Your session has expired") == "session_expired"
+    assert detect_workday_blocker("My Information", "First Name Last Name Email") is None
+
+
+def test_legal_and_eeo_questions_never_guessed():
+    assert is_legal_or_eeo_question("Are you legally authorized to work in Canada?")
+    assert is_legal_or_eeo_question("Will you require visa sponsorship?")
+    assert is_legal_or_eeo_question("Self-Identification: Gender")
+    assert not is_legal_or_eeo_question("Why do you want this software internship?")
+
+    assert profile_attestation_value("Are you legally authorized to work in Canada?", {}) is None
+    assert (
+        profile_attestation_value("Are you legally authorized to work in Canada?", {"work_authorized": True})
+        == "Yes"
+    )
+    assert (
+        profile_attestation_value("Will you require visa sponsorship?", {"requires_sponsorship": False})
+        == "No"
+    )
+    assert (
+        profile_attestation_value("Gender", {"eeo": {"gender": "Prefer not to say"}}) == "Prefer not to say"
+    )
+    assert profile_attestation_value("Gender", {}) is None
+
+
+def test_summary_handles_workday_statuses(tmp_path):
+    from datetime import date
+
+    coop = tmp_path / "coop"
+    coop.mkdir()
+    entries = [
+        {"title": "A", "company": "Acme", "status": "skipped_by_user", "deadline": "", "manual": []},
+        {"title": "B", "company": "Beta", "status": "skipped_timeout", "deadline": "", "manual": []},
+        {
+            "title": "C",
+            "company": "Gamma",
+            "status": "needs_you",
+            "reason": "CAPTCHA detected",
+            "deadline": "",
+            "manual": [],
+        },
+    ]
+    (coop / "run-live-20261215-090000.json").write_text(json.dumps(entries), encoding="utf-8")
+    summary = build_summary(coop, tmp_path / "outreach", date(2026, 12, 15))
+    msg = format_messages(summary)[0]
+    assert "Skipped by you: 1" in msg
+    assert "Skipped (timed out): 1" in msg
+    assert "Needs you: 1" in msg
+    assert "C @ Gamma: CAPTCHA detected" in msg
+
+
+# ------------------------------------------------------------------ fake Workday portal
+
+
+WD_HOST = "acme.wd3.myworkdayjobs.com"
+WD_BASE = f"https://{WD_HOST}"
+
+WD_LANDING = f"""<html><title>Software Intern - Workday</title><body>
+  <h1>Software Developer Intern</h1>
+  <button data-automation-id="adventureButton" onclick="location.href='{WD_BASE}/apply-mode'">Apply</button>
+</body></html>"""
+
+WD_APPLY_MODE = f"""<html><title>Start Application</title><body>
+  <button data-automation-id="applyManually" onclick="location.href='{WD_BASE}/step1'">Apply Manually</button>
+</body></html>"""
+
+WD_SIGN_IN = """<html><title>Sign In - Workday</title><body>
+  <h2>Sign In</h2>
+  <form><input type="email" name="email"><input type="password" name="pw">
+  <button data-automation-id="signInSubmitButton" type="submit">Sign In</button></form>
+</body></html>"""
+
+WD_STEP1 = f"""<html><title>My Information</title><body>
+  <form method="post" action="{WD_BASE}/step2">
+    <label for="fn">First Name</label><input id="fn" name="fn" required>
+    <label for="em">Email</label><input id="em" name="em" type="email" required>
+    <label for="cv">Resume</label>
+    <input id="cv" name="cv" type="file" data-automation-id="file-upload-input-ref">
+    <button data-automation-id="bottom-navigation-next-button" type="submit">Save and Continue</button>
+  </form></body></html>"""
+
+WD_STEP2 = f"""<html><title>Application Questions</title><body>
+  <form method="post" action="{WD_BASE}/review">
+    <label for="q1">Why do you want this software developer internship? (100 words)</label>
+    <textarea id="q1" name="q1" required></textarea>
+    <fieldset><legend>Are you legally authorized to work in Canada?</legend>
+      <label><input type="radio" name="auth" value="yes" required> Yes</label>
+      <label><input type="radio" name="auth" value="no" required> No</label></fieldset>
+    {{extra}}
+    <button data-automation-id="bottom-navigation-next-button" type="submit">Save and Continue</button>
+  </form></body></html>"""
+
+WD_REVIEW = f"""<html><title>Review</title><body>
+  <h2>Review and Submit</h2>
+  <form method="post" action="{WD_BASE}/submitted">
+    <button data-automation-id="bottom-navigation-submit-button" type="submit">Submit</button>
+  </form></body></html>"""
+
+WD_CAPTCHA = """<html><title>Just a moment...</title><body>
+  <p>Please verify you are human and complete the CAPTCHA.</p></body></html>"""
+
+
+class WorkdayPortal:
+    def __init__(self) -> None:
+        self.submitted: list[str] = []
+        self.step1_posts: list[str] = []
+        self.step2_posts: list[str] = []
+        self.require_signin = False
+        self.signed_in = False
+        self.captcha = False
+        self.step2_extra = ""
+
+    def handle(self, route) -> None:
+        req = route.request
+        url = urlparse(req.url)
+        html = lambda body, headers=None: route.fulfill(  # noqa: E731
+            body=body, content_type="text/html", headers=headers or {}
+        )
+        if url.hostname == "exp.test":
+            return html(DASHBOARD)
+        if url.hostname == "index.test":
+            if url.path == "/login":
+                return html(LOGIN.format(error=""))
+            if url.path == "/board" and req.method == "POST":
+                return html(board(False))
+            if url.path == "/board":
+                card = (
+                    '<div class="job-card"><a href="/job/1">Software Developer Intern</a>'
+                    "<div>Organization: Acme</div><div>Location: Ottawa, ON</div>"
+                    "<div>Mobility: Hybrid</div></div>"
+                )
+                return html(board(True, cards_html=card) if url.query else board(False))
+            if url.path == "/job/1":
+                return html(
+                    f"<html><body><h1>Software Developer Intern</h1><table>"
+                    f"<tr><th>Job ID</th><td>WD-1</td></tr>"
+                    f"<tr><th>Job Description</th><td>Build Python and web services.</td></tr>"
+                    f'</table><a href="{WD_BASE}/job/1">Apply</a></body></html>'
+                )
+        if url.hostname == WD_HOST:
+            if self.captcha:
+                return html(WD_CAPTCHA)
+            has_cookie = "wd_session=ok" in req.headers.get("cookie", "")
+            if self.require_signin and not (self.signed_in or has_cookie):
+                return html(WD_SIGN_IN)
+            if url.path == "/job/1":
+                return html(WD_LANDING)
+            if url.path == "/apply-mode":
+                return html(WD_APPLY_MODE)
+            if url.path == "/step1":
+                return html(WD_STEP1)
+            if url.path == "/step2":
+                self.step1_posts.append(req.post_data or "")
+                return html(WD_STEP2.format(extra=self.step2_extra))
+            if url.path == "/review":
+                self.step2_posts.append(req.post_data or "")
+                return html(WD_REVIEW)
+            if url.path == "/submitted":
+                self.submitted.append(req.post_data or "")
+                return html(
+                    "<html><body><h1>Thank you! Your application has been submitted.</h1></body></html>"
+                )
+        return route.fulfill(status=404, body="missing")
+
+
+@contextmanager
+def _make_bot(tmp_path, portal_obj: WorkdayPortal, profile: dict, telegram: FakeTelegram, *, with_cv=True):
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except sync_api.Error as exc:
+            pytest.skip(f"Chromium not installed: {exc}")
+        context = browser.new_context()
+        context.route(
+            re.compile(r"^https://(exp\.test|index\.test|acme\.wd3\.myworkdayjobs\.com)/.*"),
+            portal_obj.handle,
+        )
+
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        resume = tmp_path / "resume.pdf"
+        resume.write_bytes(b"%PDF-1.4 base")
+        settings = CoopSettings(
+            base_url="https://exp.test",
+            dashboard_url="https://exp.test/dashboard",
+            email="jdoe@uottawa.ca",
+            index_username="jdoe@uottawa.ca",
+            password="pw-123",
+            auth_path=tmp_path / "auth.json",
+            profile_path=tmp_path / "p.json",
+            resume_candidates=(resume,),
+            resume_path=resume,
+            transcript_path=None,
+            resume_doc_name="",
+            transcript_doc_name="",
+            cover_letter_doc_name="",
+            selectors_path=tmp_path / "s.json",
+            log_dir=tmp_path / "logs",
+            applied_log_path=tmp_path / "applied.json",
+            term="2027, Winter",
+            faculty="Engineering",
+            program="Computer Science",
+            hide_applied=True,
+            local_regex=re.compile(r"\bottawa\b", re.I),
+            max_applications=5,
+            min_delay=0,
+            max_delay=0,
+            seconds_between_applications=0,
+            headless=True,
+            llm_endpoint="",
+            llm_model="",
+            llm_answer_timeout=1,
+        )
+        cv_maker = None
+        if with_cv:
+            master = parse_master(
+                {"name": "Jane", "projects": [{"name": "Bot", "bullets": ["Built Python bot"]}]}
+            )
+            cv_maker = CvMaker(
+                master, None, tmp_path / "cvs", lambda html, path: path.write_bytes(b"%PDF") and 1
+            )
+
+        class HighFitLLM:
+            name = "fake-fit"
+
+            def query(self, system_prompt: str, user_input: str, timeout: float = 60) -> str:
+                return '{"score": 88, "cs_related": true, "reasons": ["Python match"], "red_flags": []}'
+
+        ticks = count(step=60)
+        approver = TelegramApprover(
+            TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get),
+            timeout_min=5,
+            clock=lambda: next(ticks),
+        )
+        bot = UOttawaCoopApplier(
+            context,
+            context.new_page(),
+            settings,
+            CoopSelectors(),
+            profile,
+            ScreeningAnswerer(FakeLLM(), "Python resume", profile),
+            confirm=lambda _: False,
+            interactive=False,
+            cv_maker=cv_maker,
+            approver=approver,
+            fit_checker=FitChecker(HighFitLLM(), "Python resume", profile, min_fit=60),
+        )
+        try:
+            yield bot
+        finally:
+            browser.close()
+
+
+def test_workday_multipage_prefill_approve_submits_and_records(tmp_path):
+    wd = WorkdayPortal()
+    telegram = FakeTelegram(answer="approve")
+    profile = {"first_name": "Jane", "email": "jane@uottawa.ca", "work_authorized": True}
+    with _make_bot(tmp_path, wd, profile, telegram) as bot:
+        res = bot.run(dry_run=False, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.SUBMITTED
+        assert res.external_url == f"{WD_BASE}/job/1"
+        assert res.entered_values["First Name"] == "Jane"
+        assert res.entered_values["Email"] == "jane@uottawa.ca"
+        assert res.entered_values["Resume"] == "cv.pdf"
+        assert res.entered_values["Are you legally authorized to work in Canada?"] == "Yes"
+        assert len(wd.submitted) == 1
+        assert len(bot._load_applied()) == 1
+
+        # Telegram received the summary with entered values, fit score, CV PDF, and screenshot.
+        prompt_text = telegram.texts()[0]
+        assert "Software Developer Intern @ Acme" in prompt_text
+        assert "Fit: 88/100" in prompt_text
+        assert "Entered values:" in prompt_text and "First Name: Jane" in prompt_text
+        assert any(d == "cv.pdf" for d in telegram.documents)
+        assert any(d.endswith(".png") and "pre-submit" in d for d in telegram.documents)
+
+
+def test_workday_skip_and_timeout_never_submit(tmp_path):
+    profile = {"first_name": "Jane", "email": "jane@uottawa.ca", "work_authorized": True}
+
+    wd_skip = WorkdayPortal()
+    tg_skip = FakeTelegram(answer="skip")
+    with _make_bot(tmp_path / "skip", wd_skip, profile, tg_skip) as bot:
+        res = bot.run(dry_run=False, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.SKIPPED_BY_USER
+        assert wd_skip.submitted == []
+        assert bot._load_applied() == set()
+
+    wd_to = WorkdayPortal()
+    tg_to = FakeTelegram(answer=None)
+    with _make_bot(tmp_path / "timeout", wd_to, profile, tg_to) as bot2:
+        res2 = bot2.run(dry_run=False, max_applications=5, expand="no")[0]
+        assert res2.status is ApplicationStatus.SKIPPED_TIMEOUT
+        assert wd_to.submitted == []
+
+
+def test_workday_signin_alerts_waits_for_continue_and_saves_profile(tmp_path):
+    wd = WorkdayPortal()
+    wd.require_signin = True
+    profile = {"first_name": "Jane", "email": "jane@uottawa.ca", "work_authorized": True}
+
+    bot_ref: list[UOttawaCoopApplier] = []
+
+    def simulate_user_signin(choice: str, text: str) -> None:
+        if choice == "continue":
+            # User signs in in the browser window before tapping Continue.
+            wd.signed_in = True
+            bot_ref[0].context.add_cookies(
+                [{"name": "wd_session", "value": "ok", "domain": WD_HOST, "path": "/"}]
+            )
+            bot_ref[0].context.pages[-1].goto(f"{WD_BASE}/job/1")
+
+    telegram = FakeTelegram(answer=["continue", "approve"], on_prompt=simulate_user_signin)
+    with _make_bot(tmp_path, wd, profile, telegram) as bot:
+        bot_ref.append(bot)
+        res = bot.run(dry_run=False, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.SUBMITTED
+        assert any(
+            "Sign in to Acme Workday in the browser window, then tap Continue" in t for t in telegram.texts()
+        )
+        saved = tmp_path / "browser_profiles" / WD_HOST / "storage_state.json"
+        assert saved.is_file()
+        data = json.loads(saved.read_text(encoding="utf-8"))
+        assert any(c["name"] == "wd_session" for c in data["cookies"])
+        assert len(wd.submitted) == 1
+
+
+def test_workday_unknown_required_field_becomes_needs_you_with_alert(tmp_path):
+    wd = WorkdayPortal()
+    wd.step2_extra = '<label for="gpa">Cumulative GPA</label><input id="gpa" name="gpa" required>'
+    telegram = FakeTelegram(answer="approve")
+    profile = {"first_name": "Jane", "email": "jane@uottawa.ca", "work_authorized": True}
+    with _make_bot(tmp_path, wd, profile, telegram) as bot:
+        res = bot.run(dry_run=False, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.NEEDS_YOU
+        assert "Cumulative GPA" in res.reason
+        assert res.screenshot.endswith(".png")
+        assert wd.submitted == []
+        assert any("External application needs you" in t for t in telegram.texts())
+
+
+def test_workday_captcha_stops_with_alert(tmp_path):
+    wd = WorkdayPortal()
+    wd.captcha = True
+    telegram = FakeTelegram(answer="approve")
+    profile = {"first_name": "Jane", "email": "jane@uottawa.ca", "work_authorized": True}
+    with _make_bot(tmp_path, wd, profile, telegram) as bot:
+        res = bot.run(dry_run=False, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.NEEDS_YOU
+        assert "CAPTCHA" in res.reason
+        assert res.screenshot.endswith(".png")
+        assert wd.submitted == []
+        assert any("CAPTCHA" in t for t in telegram.texts())
+
+
+@pytest.mark.skip(reason="Needs a live employer Workday tenant to verify real Workday widget DOM selectors")
+def test_live_workday_tenant_dom_selectors():
+    raise NotImplementedError

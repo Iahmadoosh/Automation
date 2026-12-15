@@ -84,6 +84,62 @@ _UNAVAILABLE_EXPLICIT = re.compile(
     re.IGNORECASE,
 )
 _UNAVAILABLE_SHORT = re.compile(r"\bnot available\b", re.IGNORECASE)
+_LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\b(?:legally\s+(?:authorized|eligible)\s+to\s+work|work\s+authoriz)", re.IGNORECASE),
+        "work_authorized",
+    ),
+    (
+        re.compile(r"\b(?:sponsorship|visa\s+sponsor|immigration\s+sponsor)", re.IGNORECASE),
+        "requires_sponsorship",
+    ),
+    (
+        re.compile(r"\b(?:citizenship|citizen|permanent\s+resident)", re.IGNORECASE),
+        "citizenship",
+    ),
+    (
+        re.compile(r"\b(?:gender|pronouns?)\b", re.IGNORECASE),
+        "gender",
+    ),
+    (
+        re.compile(r"\b(?:race|ethnicity|visible\s+minority|indigenous)\b", re.IGNORECASE),
+        "ethnicity",
+    ),
+    (
+        re.compile(r"\b(?:veteran|military\s+status)\b", re.IGNORECASE),
+        "veteran_status",
+    ),
+    (
+        re.compile(r"\b(?:disabilit(?:y|ies))\b", re.IGNORECASE),
+        "disability_status",
+    ),
+    (
+        re.compile(r"\b(?:sexual\s+orientation|lgbtq|self[- ]?identif|eeo|equal\s+employment)\b", re.I),
+        "self_identification",
+    ),
+)
+
+
+def is_legal_or_eeo_question(question: str) -> bool:
+    """True for legal attestations (work auth, sponsorship, citizenship) or EEO/demographic questions."""
+    return any(pattern.search(question) for pattern, _ in _LEGAL_EEO_PATTERNS)
+
+
+def profile_attestation_value(question: str, profile: Mapping) -> str | None:
+    """Explicit value from profile.json for a legal/EEO question, or None (never guessed)."""
+    eeo = profile.get("eeo") if isinstance(profile.get("eeo"), Mapping) else {}
+    for pattern, key in _LEGAL_EEO_PATTERNS:
+        if not pattern.search(question):
+            continue
+        raw = profile.get(key)
+        if raw is None and key in eeo:
+            raw = eeo.get(key)
+        if isinstance(raw, bool):
+            return "Yes" if raw else "No"
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+    return None
 
 
 def unreadable_posting_reason(http_status: int | None, title: str, text: str) -> str | None:
@@ -130,6 +186,7 @@ class JobCard:
     duration: str
     programs: str
     href: str
+    resolved_href: str = ""
 
     @property
     def legacy_key(self) -> str:
@@ -445,6 +502,7 @@ def parse_card(raw: Mapping) -> JobCard:
         duration=found.get("duration", ""),
         programs=found.get("programs", ""),
         href=str(raw.get("href", "")),
+        resolved_href=str(raw.get("resolvedHref", "")).strip(),
     )
 
 

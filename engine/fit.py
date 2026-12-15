@@ -108,6 +108,14 @@ _KNOWN_TECH = frozenset(
         "solidworks",
     }
 )
+_CS_TITLE_PATTERN = re.compile(
+    r"\b(?:software|front[- ]?end|back[- ]?end|full[- ]?stack|web\s+dev(?:elop\w*)?"
+    r"|web\s+engineer|mobile\s+dev(?:elop\w*)?|developer|programmer|computer\s+science"
+    r"|cyber\s?security|devops|cloud\s+engineer|data\s+(?:engineer|scien\w*)"
+    r"|machine\s+learning|\bai\b|\bml\b|qa\s+engineer|test\s+automation)\b",
+    re.IGNORECASE,
+)
+
 _HARD_BLOCKER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -153,9 +161,12 @@ FIT_SYSTEM_PROMPT = (
     'Reply with ONLY a JSON object: {"score": <int 0-100>, "cs_related": <bool>, '
     '"reasons": [<short strings>], "red_flags": [<short strings>]}.\n'
     "Role relevance rules:\n"
-    "- CS-related roles (software, web/mobile, AI/ML, data, cybersecurity, cloud, DevOps, "
-    "IT/systems administration, software QA/testing): set cs_related=true and score 0-100 on skill "
-    "and eligibility fit:\n"
+    "- CS-related roles ALWAYS include: software engineering/development, front-end, back-end, "
+    "full-stack, web development, mobile development, UI/web engineering, AI/ML, data "
+    "science/engineering/analytics, cybersecurity, cloud, DevOps/SRE, IT/systems administration, "
+    "and software QA/testing. Never mark web, front-end, back-end, or full-stack development as "
+    "not CS-related. For CS-related roles, set cs_related=true and score 0-100 on skill and "
+    "eligibility fit:\n"
     "  * 80-100: strong alignment with the student's skills, program, and projects.\n"
     "  * 60-79: reasonable fit; most core skills match or are transferable.\n"
     "  * 40-59: weak fit; significant missing domain/stack or tangential discipline.\n"
@@ -223,7 +234,11 @@ def check_blocklist(
         match = block_keywords.search(blob)
         if match:
             return f"blocked keyword ({match.group(0)!r})"
-    if skip_keywords is not None and skip_keywords.search(posting.title or ""):
+    if (
+        skip_keywords is not None
+        and skip_keywords.search(posting.title or "")
+        and not _CS_TITLE_PATTERN.search(posting.title or "")
+    ):
         return "not computer-science related"
     text_for_blockers = "\n".join(filter(None, (posting.title, posting.description)))
     for pattern, label in _HARD_BLOCKER_PATTERNS:
@@ -323,7 +338,7 @@ def _keyword_fit(posting: PostingLike, resume_text: str, profile: Mapping) -> Fi
     )
 
 
-def _parse_llm_fit(raw: str) -> FitResult | None:
+def _parse_llm_fit(raw: str, posting_title: str = "") -> FitResult | None:
     data = extract_json(raw)
     if not data or "score" not in data:
         return None
@@ -333,6 +348,9 @@ def _parse_llm_fit(raw: str) -> FitResult | None:
     reasons = _clean_list(data.get("reasons"))
     red_flags = _clean_list(data.get("red_flags"))
     if data.get("cs_related") is False:
+        if _CS_TITLE_PATTERN.search(posting_title):
+            # Guard against small local models falsely marking web/front-end/full-stack as non-CS.
+            return None
         if not any("not computer-science related" in f.lower() for f in red_flags):
             red_flags = ("not computer-science related", *red_flags)
         return FitResult(
@@ -381,7 +399,7 @@ def score_fit(
             ]
         )
         raw = llm.query(FIT_SYSTEM_PROMPT, user_prompt, timeout=timeout)
-        parsed = _parse_llm_fit(raw)
+        parsed = _parse_llm_fit(raw, posting.title)
         if parsed is not None:
             return parsed
     return _keyword_fit(posting, resume_text, profile)

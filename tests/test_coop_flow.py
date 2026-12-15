@@ -554,3 +554,49 @@ def test_unattended_phone_approval_shows_fit_reasons_and_threshold(portal):
     assert "+ Matched: Python, SQL" in text and "! Needs a car" in text
     assert "Location: Ottawa, ON" in text and "Deadline:" in text
     assert result.status is ApplicationStatus.SUBMITTED and len(fake.submitted) == 1
+
+
+def test_relative_href_on_board_opens_and_real_404_includes_full_url(portal):
+    bot, fake = portal
+    relative_card = (
+        '<div class="job-card"><a href="details/42?src=board">Relative Role</a>'
+        "<div>Organization: RelCo</div><div>Location: Ottawa, ON</div><div>Mobility: Hybrid</div></div>"
+        '<div class="job-card"><a href="/job/404">Missing Role</a>'
+        "<div>Organization: GoneCo</div><div>Location: Ottawa, ON</div><div>Mobility: Hybrid</div></div>"
+    )
+    referers: list[str] = []
+
+    def handle_custom(route):
+        req = route.request
+        url = urlparse(req.url)
+        if url.path == "/board" and url.query:
+            return route.fulfill(
+                body=board(True, cards_html=relative_card).replace(
+                    "<html>", '<html><head><base href="https://index.test/portal/"></head>'
+                ),
+                content_type="text/html",
+            )
+        if url.path == "/portal/details/42" and url.query == "src=board":
+            referers.append(req.headers.get("referer", ""))
+            return route.fulfill(body=posting(42, with_apply=False), content_type="text/html")
+        if url.path == "/job/404":
+            return route.fulfill(
+                status=404,
+                body="<html><title>404</title><body>Not found</body></html>",
+                content_type="text/html",
+            )
+        return fake.handle(route)
+
+    bot.context.unroute_all()
+    bot.context.route(re.compile(r"^https://(exp|index)\.test/.*"), handle_custom)
+
+    results = {r.title: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    assert results["Relative Role"].status is ApplicationStatus.NO_APPLY_BUTTON
+    assert results["Relative Role"].job_id == "J-42"
+    assert referers and referers[0].startswith("https://index.test/board")
+
+    missing = results["Missing Role"]
+    assert missing.status is ApplicationStatus.ERROR
+    assert "HTTP 404" in missing.reason
+    assert "https://index.test/job/404" in missing.reason
+    assert missing.screenshot.endswith(".png")
