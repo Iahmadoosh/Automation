@@ -48,6 +48,23 @@ def test_needs_you_and_deadlines(tmp_path):
     assert s.deadlines_soon == ["Gpa job @ Acme (due Nov 26)"]
 
 
+def test_skips_for_review_and_low_fit_are_reported_with_fit_scores(tmp_path):
+    coop = tmp_path / "coop"
+    write(
+        coop / "run-live-20261124-090000.json",
+        [
+            entry("Rev", "skipped_needs_review", reason="needs you: GPA (short factual field)", fit_score=75),
+            entry("Low", "skipped_low_fit", reason="fit 30 < 60", fit_score=30),
+            entry("Sent", "submitted", fit_score=88),
+        ],
+    )
+    s = build_summary(coop, tmp_path / "outreach", DAY)
+    assert s.needs_you == ["Rev @ Acme (fit 75): needs you: GPA (short factual field)"]
+    assert s.submitted == ["Sent @ Acme (fit 88)"]
+    text = format_messages(s)[0]
+    assert "Skipped, needs your review: 1" in text and "Skipped, low fit: 1" in text
+
+
 def test_messages_include_counts_and_one_message_per_draft(tmp_path):
     coop = tmp_path / "coop"
     write(coop / "run-live-20261124-090000.json", [entry("A", "submitted", cv_path="output/cvs/a/cv.pdf")])
