@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from playwright.sync_api import BrowserContext, Dialog, Locator, Page, Response
 from playwright.sync_api import Error as PlaywrightError
@@ -32,6 +32,7 @@ from adapters.coop_parsing import (
 )
 from adapters.coop_selectors import CoopSelectors
 from adapters.uottawa_index import IndexNavigator
+from adapters.workday import WorkdayApplier, is_external_host
 from core.config import CoopSettings
 from core.errors import IndexLoginError, LayoutChangedError, SessionExpiredError
 from core.throttle import RateLimiter, Throttle
@@ -142,6 +143,9 @@ class ApplicationStatus(StrEnum):
     DRY_RUN = "dry_run_complete"
     SUBMITTED = "submitted"
     DECLINED = "declined_at_confirmation"
+    SKIPPED_BY_USER = "skipped_by_user"
+    SKIPPED_TIMEOUT = "skipped_timeout"
+    NEEDS_YOU = "needs_you"
     ALREADY_APPLIED = "already_applied"
     NO_APPLY_BUTTON = "no_application_form"
     PDF_POSTING = "pdf_posting"
@@ -195,6 +199,8 @@ class ApplicationResult:
     min_fit: int | None = None
     approval: Approval | None = None
     term: str = ""
+    entered_values: dict[str, str] = field(default_factory=dict)
+    external_url: str = ""
 
     @classmethod
     def for_card(cls, group: str, card: JobCard, status: ApplicationStatus, **kwargs) -> "ApplicationResult":
@@ -264,10 +270,25 @@ class UOttawaCoopApplier:
         self.navigator = IndexNavigator(
             context, settings, selectors, self.throttle, interactive, self.capture_failure
         )
+        self.workday = WorkdayApplier(
+            context=context,
+            settings=settings,
+            selectors=selectors,
+            profile=profile,
+            answerer=answerer,
+            documents=self.documents,
+            throttle=self.throttle,
+            confirm=self.confirm,
+            capture_failure=self.capture_failure,
+            screenshot_fn=self._screenshot,
+            enumerate_fields=self._fields,
+            approver=approver,
+        )
         self._board: Page | None = None
         self._board_url = ""
         self._current_term = ""
         self._last_http_status: int | None = None
+        self._last_posting_url = ""
         self._dialogs: list[str] = []
         self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
         self.on_progress: Callable[[], None] | None = None  # e.g. keeps the run lock fresh
@@ -328,16 +349,21 @@ class UOttawaCoopApplier:
     def _open_card(self, card: JobCard) -> Page:
         board = self._board
         self._last_http_status = None
+        self._last_posting_url = ""
         # Re-scrape so data-coop-card tags are fresh even after the board re-rendered.
         current = next((c for c in self.navigator.scrape_cards(board) if c.key == card.key), None)
         if current is None:
             raise LayoutChangedError("Listing is no longer on the filtered board.")
         if canonical_href(current.href):
+            target_url = current.resolved_href or urljoin(board.url, current.href.strip())
+            self._last_posting_url = target_url
             work = self.context.new_page()
-            self._last_http_status = goto_with_backoff(work, urljoin(board.url, current.href))
+            self._last_http_status = goto_with_backoff(work, target_url, referer=board.url)
             settle(work)
+            self._last_posting_url = work.url or target_url
         else:
             work = click_and_follow(self.context, board, board.locator(f'[data-coop-card="{current.idx}"]'))
+            self._last_posting_url = work.url
         self.navigator.check_session(work)
         self.throttle.pause()
         return work
@@ -363,10 +389,19 @@ class UOttawaCoopApplier:
         rich = any(f.tag in ("textarea", "select") or f.type in ("file", "radio") for f in fields)
         return rich or sum(f.type in ("text", "email", "tel") for f in fields) >= 2
 
+    def _portal_hosts(self) -> tuple[str, ...]:
+        hosts = [urlparse(self.settings.base_url).hostname or ""]
+        if self._board is not None:
+            hosts.append(urlparse(self._board.url).hostname or "")
+        return tuple(h for h in hosts if h)
+
+    def _is_external(self, page: Page) -> bool:
+        return is_external_host(page.url, self._portal_hosts(), self.selectors.login_hosts)
+
     def _advance_to_form(self, page: Page) -> Page | None:
         """Click through intermediary pages (Apply / Continue to Application / redirect notice)."""
         for _ in range(MAX_ADVANCE_HOPS):
-            if self._has_form(page):
+            if self._is_external(page) or self._has_form(page):
                 return page
             button = first_visible([page.locator(self.selectors.apply_button)], timeout_ms=4000)
             if button is None:
@@ -376,7 +411,7 @@ class UOttawaCoopApplier:
             page = click_and_follow(self.context, page, button)
             self.navigator.check_session(page)
             self.throttle.pause()
-        return page if self._has_form(page) else None
+        return page if (self._is_external(page) or self._has_form(page)) else None
 
     def _type_into(self, locator: Locator, value: str) -> bool:
         locator.scroll_into_view_if_needed()
@@ -493,6 +528,12 @@ class UOttawaCoopApplier:
             result.reason = "no Apply button or form found (closed, external, or selectors need calibration)"
             result.screenshot = self._screenshot(page, posting, "no-form")
             return result
+        if self._is_external(form_page):
+            # Sync mutable hooks in case tests/callers reassigned bot.approver, bot.confirm or bot.answerer.
+            self.workday.approver = self.approver
+            self.workday.confirm = self.confirm
+            self.workday.answerer = self.answerer
+            return self.workday.apply(form_page, posting, result, dry_run=dry_run)
 
         job = JobContext(posting.title, posting.company, posting.description)
         handled: set = set()
@@ -666,7 +707,8 @@ class UOttawaCoopApplier:
             )
             if unreadable:
                 result.status = ApplicationStatus.ERROR
-                result.reason = f"couldn't open posting: {unreadable}"
+                url_note = f" ({self._last_posting_url})" if self._last_posting_url else ""
+                result.reason = f"couldn't open posting: {unreadable}{url_note}"
                 result.screenshot = self.capture_failure(work, card.title)
                 return result
             posting = self.read_posting(work, card)
@@ -689,11 +731,15 @@ class UOttawaCoopApplier:
         except (PlaywrightError, LayoutChangedError) as exc:
             result.status = ApplicationStatus.ERROR
             first_line = str(exc).splitlines()[0]
-            result.reason = (
-                f"couldn't open posting: {first_line}"
-                if work is None and isinstance(exc, PlaywrightError)
-                else first_line
-            )
+            if work is None and isinstance(exc, PlaywrightError):
+                url_note = (
+                    f" ({self._last_posting_url})"
+                    if self._last_posting_url and self._last_posting_url not in first_line
+                    else ""
+                )
+                result.reason = f"couldn't open posting: {first_line}{url_note}"
+            else:
+                result.reason = first_line
             result.screenshot = self.capture_failure(work or self._board, card.title)
         finally:
             self._return_to_board(work)

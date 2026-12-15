@@ -16,12 +16,20 @@ class FakeResponse:
 
 
 class FakeTelegram:
-    """answer: "approve" / "skip" / None (never answers). A stranger's press can be queued first."""
+    """answer: "approve" / "skip" / "continue" / None, or a sequence of answers per prompt."""
 
-    def __init__(self, answer: str | None = None, stranger_first: bool = False, down: bool = False) -> None:
+    def __init__(
+        self,
+        answer: str | list[str | None] | None = None,
+        stranger_first: bool = False,
+        down: bool = False,
+        on_prompt=None,
+    ) -> None:
         self.answer = answer
+        self._answers = list(answer) if isinstance(answer, list) else None
         self.stranger_first = stranger_first
         self.down = down
+        self.on_prompt = on_prompt
         self.calls: list[tuple[str, dict]] = []
         self.documents: list[str] = []
         self.updates: list[dict] = []
@@ -55,10 +63,18 @@ class FakeTelegram:
         message_id = self._next_id
         buttons = payload.get("reply_markup", {}).get("inline_keyboard", [[]])[0]
         by_label = {b["text"].lower(): b["callback_data"] for b in buttons}
-        if buttons and self.stranger_first:
+        if buttons and self.stranger_first and "approve" in by_label:
             self._queue(message_id, by_label["approve"], "666")
-        if buttons and self.answer:
-            self._queue(message_id, by_label[self.answer], CHAT)
+        if buttons:
+            choice = (
+                self._answers.pop(0)
+                if self._answers
+                else (self.answer if isinstance(self.answer, str) else None)
+            )
+            if choice and choice in by_label:
+                if self.on_prompt is not None:
+                    self.on_prompt(choice, payload.get("text", ""))
+                self._queue(message_id, by_label[choice], CHAT)
         return FakeResponse(200, {"ok": True, "result": {"message_id": message_id}})
 
     def get(self, url: str, params: dict, timeout: float) -> FakeResponse:
