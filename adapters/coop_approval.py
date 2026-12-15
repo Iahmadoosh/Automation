@@ -88,7 +88,11 @@ class TelegramApprover:
             return Approval(False, "phone", now_iso(), f"Telegram error, skipped: {exc}")
 
     def _ask(self, result: ApplicationResult) -> Approval:
-        for path, caption in ((result.cv_path, "Tailored CV"), (result.screenshot, "Form before Submit")):
+        for path, caption in (
+            (result.cv_path, "Tailored CV"),
+            (result.cover_letter_path, "Tailored Cover Letter"),
+            (result.screenshot, "Form before Submit"),
+        ):
             if path and Path(path).is_file():
                 self.notifier.send_document(Path(path), f"{caption}: {result.title}")
         text = approval_text(result)

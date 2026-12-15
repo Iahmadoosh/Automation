@@ -45,6 +45,7 @@ from core.errors import (
 from core.lock import refresh_lock, run_lock
 from core.notify import TelegramNotifier, load_notifier
 from core.summary import build_summary, format_messages
+from engine.cover_letter import CoverLetterMaker, make_cover_letter_llm
 from engine.cv import CvMaker, load_master
 from engine.fit import FitChecker
 from engine.llm import LocalLLM, make_llm
@@ -386,10 +387,21 @@ def main(argv: list[str] | None = None) -> int:
         if cv_parts:
             cv_settings, master, cv_llm = cv_parts
             pdf_browser = p.chromium.launch(headless=True)  # PDF printing needs headless Chromium
+            pdf_renderer = make_pdf_renderer(pdf_browser)
+            cover_llm = make_cover_letter_llm(cv_settings)
+            cover_maker = CoverLetterMaker(master, cover_llm, pdf_renderer)
             cv_maker = CvMaker(
-                master, cv_llm, cv_settings.out_dir, make_pdf_renderer(pdf_browser), cv_settings.max_projects
+                master,
+                cv_llm,
+                cv_settings.out_dir,
+                pdf_renderer,
+                cv_settings.max_projects,
+                cover_letter_maker=cover_maker,
             )
-            print(f"Tailored CVs on, written by {cv_llm.name if cv_llm else 'keyword matching'}.")
+            print(
+                f"Tailored CVs on ({cv_llm.name if cv_llm else 'keyword matching'}); "
+                f"cover letters via {cover_llm.name if cover_llm else 'plain template fallback'}."
+            )
         bot = UOttawaCoopApplier(
             context,
             page,
