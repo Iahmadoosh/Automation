@@ -12,6 +12,11 @@ from core.errors import RunLockedError
 STALE_AFTER_S = 3 * 3600
 
 
+def refresh_lock(path: Path) -> None:
+    """Mark a long run as alive so its lock never looks stale."""
+    path.touch(exist_ok=True)
+
+
 @contextmanager
 def run_lock(path: Path, stale_after_s: float = STALE_AFTER_S) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)

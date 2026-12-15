@@ -103,6 +103,9 @@ class IndexNavigator:
         host = urlparse(page.url).hostname or ""
         return any(host.endswith(h) for h in self.selectors.login_hosts)
 
+    def on_sso(self, page: Page) -> bool:
+        return self._on_sso(page)
+
     def check_session(self, page: Page) -> None:
         if self._on_sso(page):
             raise SessionExpiredError("Redirected to Microsoft sign-in; run `python coop.py login`.")

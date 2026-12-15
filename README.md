@@ -136,6 +136,14 @@ Never filled automatically: attestation checkboxes, unknown dropdowns, and short
 fields (GPA, availability). They're listed as "needs you". Portal `confirm()` dialogs are
 always dismissed, so a dialog can't submit anything without you.
 
+A Submit only counts as `submitted` when the page afterwards shows confirmation text
+(`submitted_regex`: "thank you", "application submitted/received", "already applied", and the
+French equivalents). If the page redirects to Microsoft sign-in, or shows no confirmation text, the
+result is `submit_unconfirmed`: it isn't added to the applied list, the end-of-run Telegram message
+lists it, and you should check on the portal whether it went through. **On your first live
+submit, check that the portal's confirmation page matches `submitted_regex`**; if it doesn't, set
+`submitted_regex` in `data/coop_selectors.json`.
+
 ### Calibrating
 Every step tries an optional override from `data/coop_selectors.json` first, then built-in
 role, label, and text fallbacks. If a step fails, use `python coop.py inspect` on that page and
@@ -243,16 +251,18 @@ Register-ScheduledTask -TaskName "Job hunt summary" -Action $sumAction -Trigger 
 ```
 
 `-StartWhenAvailable` runs a missed task as soon as your PC is awake. Two overlapping runs cannot
-collide: a run lock (`logs/coop/run.lock`) prevents concurrent runs and expires automatically after
-3 hours if a previous run crashed.
+collide: a run lock (`logs/coop/run.lock`) prevents concurrent runs. A running job refreshes it at
+each listing, so it only expires (after 3 hours without progress) when a previous run crashed.
 
 **Unattended & approval modes:**
 - `--unattended` forces headless mode, disables all terminal prompts (requires `--expand yes` or
   `--expand no`), and defaults to `--approve phone`.
 - `--approve terminal` (default for interactive runs) asks in the terminal before each Submit.
-- `--approve phone` sends the tailored CV, pre-submit screenshot, fit score, and answers to Telegram
-  with **Approve** / **Skip** buttons, waiting up to `APPROVAL_TIMEOUT_MIN` minutes (default `30`;
-  timeout or Telegram errors skip safely).
+- `--approve phone` (the recommended unattended mode) sends the tailored CV, pre-submit screenshot,
+  and a message with the job's location and deadline, the fit score with the minimum that applied,
+  the fit reasons (matched and missing skills) and red flags, and every answer, with **Approve** /
+  **Skip** buttons. Every essay is approved by you before it's sent. It waits up to
+  `APPROVAL_TIMEOUT_MIN` minutes (default `30`; timeout or Telegram errors skip safely).
 - `--approve auto` submits only when no field needs you, no portal dialog was dismissed, and the
   posting passed fit scoring; anything else becomes `skipped_needs_review`.
 
@@ -269,7 +279,9 @@ Run `python coop.py login` on your PC to sign in again and refresh the saved ses
 `COOP_ALLOW_COMPANIES`, `COOP_BLOCK_COMPANIES`, and `COOP_BLOCK_KEYWORDS` in `.env`, then scored
 0–100 against your resume (`COOP_MIN_FIT`, default `60`). Low-fit postings are skipped before form
 filling (`skipped_low_fit`), and scores appear in both Telegram approval prompts and the evening
-summary.
+summary. The run start message prints the minimum fit in use. Before trusting unattended runs,
+review the first 20 fit decisions (`fit_score`, `fit_reasons`, `fit_red_flags` and `status` in
+`logs/coop/run-*.json`) and adjust `COOP_MIN_FIT` if good jobs are being skipped or poor ones kept.
 
 Referral drafts are read from `logs/outreach/drafts-YYYYMMDD.json` (a list of objects with `name`,
 `company`, `profile_url` and `message`). The outreach tool that writes them is still to come, so

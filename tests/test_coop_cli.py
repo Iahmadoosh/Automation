@@ -1,5 +1,7 @@
 import argparse
 import json
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +9,8 @@ import pytest
 import coop
 from adapters.uottawa_coop import ApplicationResult, ApplicationStatus
 from core.errors import LayoutChangedError, SessionExpiredError
+from core.notify import TelegramNotifier
+from tests.fake_telegram import CHAT, TOKEN, FakeTelegram
 
 
 def test_unattended_defaults_to_phone_approval():
@@ -118,3 +122,28 @@ def test_failure_before_any_listing_writes_no_report(tmp_path):
 def test_finished_run_reports_once_even_when_empty(tmp_path):
     assert _run(tmp_path, FakeBot(0, None)) == 0
     assert len(list(tmp_path.glob("run-dry-*.json"))) == 1
+
+
+def test_run_keeps_its_lock_fresh_and_flags_unconfirmed_submits(tmp_path):
+    seen: list[float] = []
+
+    class ProgressBot(FakeBot):
+        def run(self, **_: object) -> list[ApplicationResult]:
+            lock = tmp_path / "run.lock"
+            os.utime(lock, (0, 0))  # as if the run had been going for hours
+            self.on_progress()
+            seen.append(lock.stat().st_mtime)
+            self.results = [
+                ApplicationResult(
+                    "Ottawa", "J-1", "Dev", "Acme", "Ottawa", ApplicationStatus.SUBMIT_UNCONFIRMED
+                )
+            ]
+            return self.results
+
+    telegram = FakeTelegram()
+    settings = SimpleNamespace(log_dir=tmp_path, password="pw", max_applications=5)
+    args = argparse.Namespace(max=None, yes=False, expand="no")
+    notifier = TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get)
+    assert coop._run(ProgressBot(0, None), args, settings, "live", notifier) == 0
+    assert seen[0] > time.time() - 60
+    assert "Submitted but not confirmed, check these on the portal:\n- Dev @ Acme" in telegram.texts()[-1]

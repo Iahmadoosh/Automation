@@ -98,3 +98,34 @@ def test_job_evaluator_uses_injected_llm_client():
 
     result = JobEvaluator({}, None, Fake()).evaluate("Dev", "Acme", "Python", "dev", "Any")
     assert result == {"match": True, "confidence": 80, "reason": "fits"}
+
+
+def lm_studio(output):
+    return LocalLLM("http://localhost:1234/api/v1/chat", "m", post=Post(Resp(200, {"output": output})))
+
+
+def test_local_reasoning_items_never_reach_the_answer():
+    reply = [
+        {"type": "reasoning", "content": "The user wants me to sound eager..."},
+        {"type": "message", "content": "I build Python tools."},
+    ]
+    assert lm_studio(reply).query("s", "u") == "I build Python tools."
+    assert (
+        lm_studio([{"type": "thinking", "text": "hmm"}, {"text": "ok", "thought": False}]).query("s", "u")
+        == "ok"
+    )
+
+
+def test_local_think_tags_inside_a_message_are_stripped():
+    reply = [{"type": "message", "content": "<think>plan the answer</think>I build Python tools."}]
+    assert lm_studio(reply).query("s", "u") == "I build Python tools."
+
+
+def test_local_reply_that_is_only_reasoning_is_empty():
+    assert lm_studio([{"type": "reasoning", "content": "Let me think."}]).query("s", "u") == ""
+    assert lm_studio([{"text": "Let me think.", "thought": True}]).query("s", "u") == ""
+
+
+def test_gemini_reply_that_is_only_thought_is_empty():
+    post = Post(ok({"text": "thinking...", "thought": True}))
+    assert GeminiLLM(KEY, "m", post=post).query("s", "u") == ""

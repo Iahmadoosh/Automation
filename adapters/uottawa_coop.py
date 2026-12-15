@@ -146,6 +146,7 @@ class ApplicationStatus(StrEnum):
     PDF_POSTING = "pdf_posting"
     SKIPPED_NEEDS_REVIEW = "skipped_needs_review"
     SKIPPED_LOW_FIT = "skipped_low_fit"
+    SUBMIT_UNCONFIRMED = "submit_unconfirmed"
     ERROR = "error"
 
 
@@ -188,6 +189,9 @@ class ApplicationResult:
     dialogs: list[str] = field(default_factory=list)
     fit_score: int | None = None
     fit_source: str = ""
+    fit_reasons: list[str] = field(default_factory=list)
+    fit_red_flags: list[str] = field(default_factory=list)
+    min_fit: int | None = None
     approval: Approval | None = None
 
     @classmethod
@@ -262,6 +266,7 @@ class UOttawaCoopApplier:
         self._board_url = ""
         self._dialogs: list[str] = []
         self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
+        self.on_progress: Callable[[], None] | None = None  # e.g. keeps the run lock fresh
         # Never let a portal confirm() submit anything on our behalf.
         context.on("page", lambda p: p.on("dialog", self._dismiss_dialog))
         page.on("dialog", self._dismiss_dialog)
@@ -513,14 +518,22 @@ class UOttawaCoopApplier:
         submit.click()
         settle(form_page)
         self.throttle.pause(2)
-        confirmed = re.search(
-            self.selectors.already_applied_regex, form_page.inner_text("body"), re.IGNORECASE
-        )
-        if not confirmed and form_page.locator(self.selectors.submit_button).first.is_visible():
+        # Unconfirmed submits are never recorded as applied, so they're retried and shown to you.
+        if self.navigator.on_sso(form_page):
+            result.status = ApplicationStatus.SUBMIT_UNCONFIRMED
+            result.reason = "session expired after Submit"
+            result.screenshot = self._screenshot(form_page, posting, "submit-unconfirmed")
+            return result
+        if form_page.locator(self.selectors.submit_button).first.is_visible():
             # e.g. "This field is required" kept the form open: not applied, don't record it.
             result.status = ApplicationStatus.ERROR
             result.reason = "form still open after Submit (validation error?); check the screenshot"
             result.screenshot = self._screenshot(form_page, posting, "submit-failed")
+            return result
+        if not re.search(self.selectors.submitted_regex, form_page.inner_text("body"), re.IGNORECASE):
+            result.status = ApplicationStatus.SUBMIT_UNCONFIRMED
+            result.reason = "no confirmation text on the page after Submit"
+            result.screenshot = self._screenshot(form_page, posting, "submit-unconfirmed")
             return result
         result.status = ApplicationStatus.SUBMITTED
         result.screenshot = self._screenshot(form_page, posting, "submitted")
@@ -577,6 +590,8 @@ class UOttawaCoopApplier:
         fit = self.fit_checker.evaluate(posting)
         result.fit_score = fit.score
         result.fit_source = fit.source
+        result.fit_reasons, result.fit_red_flags = list(fit.reasons), list(fit.red_flags)
+        result.min_fit = self.fit_checker.min_fit
         detail = "; ".join(fit.red_flags or fit.reasons)
         print(f"  Fit: {fit.score}/100 ({fit.source}){': ' + detail if detail else ''}")
         if fit.blocked_by:
@@ -635,6 +650,8 @@ class UOttawaCoopApplier:
             print(
                 f"\n[{group}] {card.title} @ {card.organization or '?'} ({card.location or 'location n/a'})"
             )
+            if self.on_progress is not None:
+                self.on_progress()
             result = self._process_card(group, card, state, **mode)
             print(f"  -> {result.status.value}{': ' + result.reason if result.reason else ''}")
             self.results.append(result)
