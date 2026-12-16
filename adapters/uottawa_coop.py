@@ -692,6 +692,7 @@ class UOttawaCoopApplier:
         if _PDF_POSTING.search(card.href):
             return self._save_pdf_posting(card, result)
         work = None
+        interrupted = False
         try:
             work = self._open_card(card)
             unreadable = unreadable_posting_reason(
@@ -721,6 +722,9 @@ class UOttawaCoopApplier:
             if result.status is ApplicationStatus.SUBMITTED:
                 state.applied.add(card.key)
                 self._save_applied(state.applied)
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         except (SessionExpiredError, IndexLoginError):
             raise
         except (PlaywrightError, LayoutChangedError) as exc:
@@ -733,7 +737,8 @@ class UOttawaCoopApplier:
             )
             result.screenshot = self.capture_failure(work or self._board, card.title)
         finally:
-            self._return_to_board(work)
+            if not interrupted:
+                self._return_to_board(work)
         return result
 
     def _process_group(

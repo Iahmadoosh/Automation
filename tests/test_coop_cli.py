@@ -147,3 +147,68 @@ def test_run_keeps_its_lock_fresh_and_flags_unconfirmed_submits(tmp_path):
     assert coop._run(ProgressBot(0, None), args, settings, "live", notifier) == 0
     assert seen[0] > time.time() - 60
     assert "Submitted but not confirmed, check these on the portal:\n- Dev @ Acme" in telegram.texts()[-1]
+
+
+def test_keyboard_interrupt_releases_lock_writes_report_and_no_traceback(tmp_path, capsys):
+    code = _run(tmp_path, FakeBot(2, KeyboardInterrupt()))
+    out = capsys.readouterr().out
+    assert code == 130
+    assert not (tmp_path / "run.lock").exists()
+    [report] = tmp_path.glob("run-dry-*.json")
+    assert [r["job_id"] for r in json.loads(report.read_text(encoding="utf-8"))] == ["J-0", "J-1"]
+    assert "Run stopped by you. Progress so far is saved." in out
+    assert "Traceback" not in out
+
+
+def test_browser_close_error_after_interrupt_is_one_line_with_no_traceback(tmp_path, monkeypatch, capsys):
+    from contextlib import contextmanager
+
+    from playwright.sync_api import Error as PlaywrightError
+
+    class BrokenBrowser:
+        def new_context(self, **_: object):
+            return SimpleNamespace(new_page=lambda: object(), pages=[])
+
+        def close(self) -> None:
+            raise PlaywrightError("Connection closed while reading from the driver\nextra details")
+
+    @contextmanager
+    def fake_playwright():
+        yield SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: BrokenBrowser()))
+
+    settings = SimpleNamespace(
+        selectors_path=tmp_path / "s.json",
+        profile_path=tmp_path / "p.json",
+        auth_path=tmp_path / "auth.json",
+        log_dir=tmp_path,
+        resume_candidates=(),
+        llm_endpoint="",
+        llm_model="",
+        llm_answer_timeout=1,
+        min_fit=60,
+        allow_companies=(),
+        block_companies=(),
+        block_keywords=None,
+        skip_keywords=None,
+        headless=True,
+        max_applications=5,
+        password="",
+        approval_timeout_min=30.0,
+    )
+    monkeypatch.setattr(coop, "load_coop_settings", lambda: settings)
+    monkeypatch.setattr(coop, "load_notifier", lambda: None)
+    monkeypatch.setattr(coop, "load_selectors", lambda _: object())
+    monkeypatch.setattr(coop, "load_profile", lambda _: {})
+    monkeypatch.setattr(coop, "load_resume", lambda _: SimpleNamespace(for_prompt=lambda: ""))
+    monkeypatch.setattr(coop, "sync_playwright", fake_playwright)
+    monkeypatch.setattr(coop, "UOttawaCoopApplier", lambda *a, **k: FakeBot(1, KeyboardInterrupt()))
+
+    code = coop.main(["run", "--expand", "no"])
+    out = capsys.readouterr().out
+    assert code == 130
+    assert not (tmp_path / "run.lock").exists()
+    [report] = tmp_path.glob("run-dry-*.json")
+    assert len(json.loads(report.read_text(encoding="utf-8"))) == 1
+    assert "Run stopped by you. Progress so far is saved." in out
+    assert "Browser close failed: Connection closed while reading from the driver" in out
+    assert "extra details" not in out and "Traceback" not in out
