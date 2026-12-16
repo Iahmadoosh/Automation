@@ -301,7 +301,7 @@ until then the summary reports 0 connections.
 ```powershell
 python -m pytest
 python -m ruff check .
-python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py engine/resume.py engine/screening.py engine/cv.py engine/llm.py engine/fit.py coop.py cv.py doctor.py tests
+python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py engine/resume.py engine/screening.py engine/cv.py engine/cover_letter.py engine/llm.py engine/fit.py coop.py cv.py doctor.py tests
 ```
 `tests/test_coop_flow.py` drives the real applier through a fake two-tier portal (dashboard -> IndEX
 popup -> login -> filters -> cards -> intermediary page -> form). It checks Ottawa-first ordering,

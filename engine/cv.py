@@ -590,6 +590,7 @@ class CvOutput:
     source: str
     warnings: list[str]
     reused: bool = False
+    cover_letter_pdf: Path | None = None
 
 
 def _slug(text: str, limit: int = 40) -> str:
@@ -611,6 +612,7 @@ class CvMaker:
         render_pdf=None,  # Callable[[str, Path], int]: html -> pdf file, returns page count
         max_projects: int = 3,
         style: str = "classic",
+        cover_letter_maker=None,
     ) -> None:
         self.master = master
         self.llm = llm
@@ -618,6 +620,7 @@ class CvMaker:
         self.render_pdf = render_pdf
         self.max_projects = max_projects
         self.style = style
+        self.cover_letter_maker = cover_letter_maker
 
     def folder_for(self, job: JobPosting, day) -> Path:
         name = f"{day:%Y%m%d}-{_slug(job.company)}-{_slug(job.title)}"
@@ -637,9 +640,12 @@ class CvMaker:
         if report_path.exists() and not force:
             report = json.loads(report_path.read_text(encoding="utf-8"))
             pdf = folder / "cv.pdf"
+            cl_pdf = None
+            if self.cover_letter_maker is not None:
+                cl_pdf = self.cover_letter_maker.make(job, day, folder, force=False).pdf
             return CvOutput(
                 folder, pdf if pdf.exists() else None, report.get("pages", 0), report.get("source", ""),
-                report.get("warnings", []), reused=True,
+                report.get("warnings", []), reused=True, cover_letter_pdf=cl_pdf,
             )  # fmt: skip
 
         folder.mkdir(parents=True, exist_ok=True)
@@ -662,4 +668,8 @@ class CvMaker:
         report = {"job": job.title, "company": job.company, "source": cv.source, "pages": pages,
                   "warnings": cv.warnings}  # fmt: skip
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        return CvOutput(folder, pdf_path, pages, cv.source, cv.warnings)
+        cl_pdf = None
+        if self.cover_letter_maker is not None:
+            cl_out = self.cover_letter_maker.make(job, day, folder, force=force)
+            cl_pdf = cl_out.pdf
+        return CvOutput(folder, pdf_path, pages, cv.source, cv.warnings, cover_letter_pdf=cl_pdf)

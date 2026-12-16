@@ -100,3 +100,32 @@ def test_form_uses_the_tailored_cv_when_one_was_made(tmp_path: Path) -> None:
 
     assert with_cv.resume_path == tailored
     assert without_cv.resume_path == tmp_path / "base.pdf"
+
+
+def test_cover_letter_file_input_receives_tailored_cover_letter(page: sync_api.Page, tmp_path: Path) -> None:
+    applier = UOttawaCoopApplier.__new__(UOttawaCoopApplier)
+    applier.documents = DocumentPrefs(tmp_path / "base.pdf", None, "", "")
+    tailored_cv = tmp_path / "cv.pdf"
+    tailored_cl = tmp_path / "cover_letter.pdf"
+    tailored_cv.write_bytes(b"%PDF")
+    tailored_cl.write_bytes(b"%PDF")
+
+    res = ApplicationResult(
+        group="Ottawa",
+        job_id="1",
+        title="Dev Intern",
+        company="Acme",
+        location="Ottawa, ON",
+        status=ApplicationStatus.PREVIEW,
+        cv_path=str(tailored_cv),
+        cover_letter_path=str(tailored_cl),
+    )
+    docs = applier._documents_for(res)
+    files = _file_fields(page)
+
+    resume_plan = plan_field(FormField.from_dom(files["resume"]), {}, docs)
+    cover_plan = plan_field(FormField.from_dom(files["cover_letter"]), {}, docs)
+
+    assert resume_plan.action is FieldAction.UPLOAD and resume_plan.value == str(tailored_cv)
+    assert cover_plan.action is FieldAction.UPLOAD and cover_plan.value == str(tailored_cl)
+    assert cover_plan.note == "cover letter"

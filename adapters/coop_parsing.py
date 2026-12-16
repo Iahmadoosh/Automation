@@ -212,6 +212,7 @@ class DocumentPrefs:
     resume_doc_name: str
     transcript_doc_name: str
     cover_letter_doc_name: str = ""
+    cover_letter_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -322,7 +323,11 @@ def plan_field(field: FormField, profile: Mapping, docs: DocumentPrefs) -> Field
 
     if field.type == "file":
         kind = _document_kind(field.label)
-        path = {"transcript": docs.transcript_path, "resume": docs.resume_path}.get(kind or "")
+        path = {
+            "transcript": docs.transcript_path,
+            "resume": docs.resume_path,
+            "cover letter": docs.cover_letter_path,
+        }.get(kind or "")
         if path and path.exists():
             return FieldPlan(field, FieldAction.UPLOAD, value=str(path), note=kind)
         return FieldPlan(field, FieldAction.MANUAL, note="file upload with no matching local document")

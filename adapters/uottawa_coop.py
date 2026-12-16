@@ -198,6 +198,7 @@ class ApplicationResult:
     manual: list[ManualItem] = field(default_factory=list)
     screenshot: str = ""
     cv_path: str = ""
+    cover_letter_path: str = ""
     dialogs: list[str] = field(default_factory=list)
     fit_score: int | None = None
     fit_source: str = ""
@@ -445,9 +446,16 @@ class UOttawaCoopApplier:
         self.throttle.pause()
 
     def _documents_for(self, result: ApplicationResult) -> DocumentPrefs:
+        docs = self.documents
         if result.cv_path and Path(result.cv_path).is_file() and result.cv_path.lower().endswith(".pdf"):
-            return replace(self.documents, resume_path=Path(result.cv_path))
-        return self.documents
+            docs = replace(docs, resume_path=Path(result.cv_path))
+        if (
+            result.cover_letter_path
+            and Path(result.cover_letter_path).is_file()
+            and result.cover_letter_path.lower().endswith(".pdf")
+        ):
+            docs = replace(docs, cover_letter_path=Path(result.cover_letter_path))
+        return docs
 
     def _fill_current_step(
         self, page: Page, job: JobContext, result: ApplicationResult, handled: set
@@ -634,6 +642,8 @@ class UOttawaCoopApplier:
             print(f"  CV not made: {str(exc).splitlines()[0]}")
             return
         result.cv_path = str(out.pdf or out.folder)
+        if out.cover_letter_pdf:
+            result.cover_letter_path = str(out.cover_letter_pdf)
         note = f" ({len(out.warnings)} warning(s) in report.json)" if out.warnings else ""
         print(f"  Tailored CV: {result.cv_path}{note}")
 
