@@ -84,6 +84,13 @@ _UNAVAILABLE_EXPLICIT = re.compile(
     re.IGNORECASE,
 )
 _UNAVAILABLE_SHORT = re.compile(r"\bnot available\b", re.IGNORECASE)
+_WINTER_2027_TITLE = re.compile(r"\bwinter\s+2027\b", re.IGNORECASE)
+WINTER_2027_REASON = "Winter 2027 posting: outside the Summer 2027, Fall 2027 and Winter 2028 terms"
+
+
+def is_winter_2027_title(title: str) -> bool:
+    """True when a posting title (or English half of a bilingual title) targets Winter 2027."""
+    return bool(_WINTER_2027_TITLE.search(title or ""))
 
 
 def unreadable_posting_reason(http_status: int | None, title: str, text: str) -> str | None:

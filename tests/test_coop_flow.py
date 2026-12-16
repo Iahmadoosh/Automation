@@ -554,3 +554,62 @@ def test_unattended_phone_approval_shows_fit_reasons_and_threshold(portal):
     assert "+ Matched: Python, SQL" in text and "! Needs a car" in text
     assert "Location: Ottawa, ON" in text and "Deadline:" in text
     assert result.status is ApplicationStatus.SUBMITTED and len(fake.submitted) == 1
+
+
+def test_winter_2027_titles_skipped_before_fit_scoring(portal):
+    class SpyFitChecker:
+        min_fit = 60
+
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def evaluate(self, posting):
+            from engine.fit import FitResult
+
+            self.seen.append(posting.title)
+            return FitResult(score=85, reasons=("match",), red_flags=(), source="llm")
+
+    bot, fake = portal
+    fake.cards_by_term = {
+        "w27": [
+            {
+                "id": 40,
+                "title": "Software Developer Intern (Winter 2027)",
+                "org": "Acme",
+                "loc": "Ottawa, ON",
+            },
+            {
+                "id": 41,
+                "title": "Développeur stagiaire (Hiver 2027) / Software Intern (Winter  2027)",
+                "org": "Beta",
+                "loc": "Ottawa, ON",
+            },
+            {
+                "id": 42,
+                "title": "Software Developer Intern (Winter 2028)",
+                "org": "Gamma",
+                "loc": "Ottawa, ON",
+            },
+            {
+                "id": 43,
+                "title": "Software Developer Intern (Summer 2027)",
+                "org": "Delta",
+                "loc": "Ottawa, ON",
+            },
+        ]
+    }
+    spy_fit = SpyFitChecker()
+    bot.fit_checker = spy_fit
+
+    results = {r.company: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    expected_reason = "Winter 2027 posting: outside the Summer 2027, Fall 2027 and Winter 2028 terms"
+    assert results["Acme"].status is ApplicationStatus.SKIPPED_LOW_FIT
+    assert results["Acme"].reason == expected_reason
+    assert results["Beta"].status is ApplicationStatus.SKIPPED_LOW_FIT
+    assert results["Beta"].reason == expected_reason
+    assert results["Gamma"].status is ApplicationStatus.DRY_RUN
+    assert results["Delta"].status is ApplicationStatus.DRY_RUN
+    assert spy_fit.seen == [
+        "Software Developer Intern (Winter 2028)",
+        "Software Developer Intern (Summer 2027)",
+    ]
