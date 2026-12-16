@@ -396,10 +396,12 @@ def main(argv: list[str] | None = None) -> int:
                 cv_settings.out_dir,
                 pdf_renderer,
                 cv_settings.max_projects,
+                cv_settings.style,
                 cover_letter_maker=cover_maker,
             )
             print(
-                f"Tailored CVs on ({cv_llm.name if cv_llm else 'keyword matching'}); "
+                f"Tailored CVs on ({cv_llm.name if cv_llm else 'keyword matching'}, "
+                f"style: {cv_settings.style}); "
                 f"cover letters via {cover_llm.name if cover_llm else 'plain template fallback'}."
             )
         bot = UOttawaCoopApplier(

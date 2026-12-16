@@ -555,7 +555,7 @@ def render_cover_letter_html(
     css = LETTER_CSS_COMPACT if compact else LETTER_CSS
     body = [
         f"<h1>{_e(master.name)}</h1>",
-        f'<div class="contact">{_contact_html(master.contact)}</div>',
+        f'<div class="contact">{_contact_html(master.contact, "|")}</div>',
         f'<div class="date">{_e(_format_date(day))}</div>',
         '<div class="salutation">Dear Hiring Manager,</div>',
         *(f'<p class="body">{_e(p)}</p>' for p in letter.paragraphs if p.strip()),
