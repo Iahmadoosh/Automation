@@ -725,3 +725,89 @@ def test_closed_postings_skip_fit_and_cv_for_message_and_board_redirect(portal, 
     assert redir_res.fit_score is None and redir_res.cv_path == ""
     assert spy_fit.calls == 0
     assert not cv_dir.exists()
+
+
+def test_apply_fallback_clicks_valid_pick_handles_signin_and_saves_elements_on_no_form(portal):
+    from pathlib import Path
+
+    class FallbackLLM:
+        name = "mock-fallback"
+
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "visible clickable elements" in system_prompt:
+                items = json.loads(user_input)
+                if self.mode == "valid":
+                    idx = next(i["index"] for i in items if i["text"] == "Apply now")
+                    return json.dumps({"index": idx, "reason": "Starts application"})
+                if self.mode == "reject":
+                    idx = next(i["index"] for i in items if i["text"] == "Add to cart")
+                    return json.dumps({"index": idx, "reason": "Wrong control"})
+                raise TimeoutError("mock LLM timeout")
+            if "UNSURE" in system_prompt:
+                return "1"
+            return "I am a 2nd-year CSI student who builds Python tools."
+
+    def custom_posting(action_js: str) -> str:
+        return (
+            "<html><body>"
+            '<header><nav><a href="/locations">Locations</a></nav></header>'
+            "<main><h1>Software Intern</h1>"
+            f'<div role="button" onclick="{action_js}">Apply now</div>'
+            '<div role="button" onclick="window.cartClicked=true">Add to cart</div>'
+            "<p>Build Python services.</p></main></body></html>"
+        )
+
+    bot, fake = portal
+    fake.cards_by_term = {
+        "w27": [
+            {"id": 70, "title": "Custom Button Intern", "org": "Acme", "loc": "Ottawa, ON"},
+            {"id": 71, "title": "SignIn Gate Intern", "org": "Beta", "loc": "Ottawa, ON"},
+        ]
+    }
+    fake.posting_overrides = {
+        70: (200, custom_posting("location.href='/job/70/apply'")),
+        71: (200, custom_posting("location.href='/signin'")),
+    }
+    bot.context.route(
+        "https://index.test/signin",
+        lambda r: r.fulfill(
+            status=200,
+            content_type="text/html",
+            body='<html><body><h2>Sign in to apply</h2><input type="password" name="pw"></body></html>',
+        ),
+    )
+
+    bot.answerer = ScreeningAnswerer(FallbackLLM("valid"), "resume", {})
+    results = {r.title: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    assert results["Custom Button Intern"].status is ApplicationStatus.DRY_RUN
+    assert results["SignIn Gate Intern"].status is ApplicationStatus.NEEDS_YOU
+    assert "sign-in" in results["SignIn Gate Intern"].reason.lower()
+    assert fake.submitted == []
+
+    # Rejected pick ("Add to cart") -> no_application_form and .elements.json saved next to screenshot.
+    fake.cards_by_term = {
+        "w27": [{"id": 70, "title": "Custom Button Intern", "org": "Acme", "loc": "Ottawa, ON"}]
+    }
+    bot.answerer = ScreeningAnswerer(FallbackLLM("reject"), "resume", {})
+    rejected = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+    assert rejected.status is ApplicationStatus.NO_APPLY_BUTTON
+    shot = Path(rejected.screenshot)
+    elements_file = shot.with_suffix(".elements.json")
+    assert shot.is_file() and elements_file.is_file()
+    saved = json.loads(elements_file.read_text(encoding="utf-8"))
+    texts = {item["text"] for item in saved}
+    assert {"Locations", "Apply now", "Add to cart"} <= texts
+    by_text = {item["text"]: item for item in saved}
+    assert by_text["Locations"]["in_posting_container"] is False
+    assert by_text["Apply now"]["in_posting_container"] is True
+    assert by_text["Apply now"]["in_iframe"] is False
+
+    # LLM timeout -> falls back explicitly to no_application_form with error reported and elements saved.
+    bot.answerer = ScreeningAnswerer(FallbackLLM("fail"), "resume", {})
+    failed = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+    assert failed.status is ApplicationStatus.NO_APPLY_BUTTON
+    assert "TimeoutError" in failed.reason
+    assert Path(failed.screenshot).with_suffix(".elements.json").is_file()

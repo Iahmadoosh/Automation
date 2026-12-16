@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
@@ -14,6 +15,14 @@ from urllib.parse import urljoin
 from playwright.sync_api import BrowserContext, Dialog, Locator, Page, Response
 from playwright.sync_api import Error as PlaywrightError
 
+from adapters.apply_fallback import (
+    FALLBACK_POST_CLICK_WAIT_MS,
+    ClickableElement,
+    classify_post_click,
+    collect_clickable_elements,
+    pick_apply_element,
+    save_elements_json,
+)
 from adapters.browser_utils import click_and_follow, first_visible, goto_with_backoff, settle
 from adapters.coop_parsing import (
     DOCTORAL_ELIGIBILITY_REASON,
@@ -161,6 +170,7 @@ class ApplicationStatus(StrEnum):
     ALREADY_APPLIED = "already_applied"
     NO_APPLY_BUTTON = "no_application_form"
     POSTING_CLOSED = "posting_closed"
+    NEEDS_YOU = "needs_you"
     PDF_POSTING = "pdf_posting"
     SKIPPED_NEEDS_REVIEW = "skipped_needs_review"
     SKIPPED_LOW_FIT = "skipped_low_fit"
@@ -288,6 +298,7 @@ class UOttawaCoopApplier:
         self._current_term = ""
         self._last_http_status: int | None = None
         self._last_requested_url = ""
+        self._last_advance_page: Page | None = None
         self._dialogs: list[str] = []
         self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
         self.on_progress: Callable[[], None] | None = None  # e.g. keeps the run lock fresh
@@ -387,7 +398,9 @@ class UOttawaCoopApplier:
 
     def _advance_to_form(self, page: Page) -> Page | None:
         """Click through intermediary pages (Apply / Continue to Application / redirect notice)."""
+        self._last_advance_page = page
         for _ in range(MAX_ADVANCE_HOPS):
+            self._last_advance_page = page
             if self._has_form(page):
                 return page
             button = first_visible([page.locator(self.selectors.apply_button)], timeout_ms=4000)
@@ -398,7 +411,85 @@ class UOttawaCoopApplier:
             page = click_and_follow(self.context, page, button)
             self.navigator.check_session(page)
             self.throttle.pause()
+        self._last_advance_page = page
         return page if self._has_form(page) else None
+
+    def _has_visible_password_input(self, page: Page) -> bool:
+        try:
+            return page.locator('input[type="password"]').first.is_visible()
+        except PlaywrightError:
+            return False
+
+    def _inspect_post_click(self, before_url: str, page: Page) -> tuple[str, str]:
+        try:
+            has_form = self._has_form(page)
+            body_text = page.inner_text("body")
+        except PlaywrightError:
+            return "no_application_form", ""
+        return classify_post_click(
+            before_url=before_url,
+            after_url=page.url,
+            is_sso=self.navigator.on_sso(page),
+            has_password_input=self._has_visible_password_input(page),
+            has_form=has_form,
+            body_text=body_text,
+        )
+
+    def _click_fallback_control(self, page: Page, target: Locator) -> tuple[str, Page, str]:
+        before_pages = list(self.context.pages)
+        before_url = page.url
+        try:
+            target.click()
+        except PlaywrightError as exc:
+            first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            print(f"  Fallback Apply click failed ({first_line}).")
+            return "no_application_form", page, f"fallback Apply click failed: {first_line}"
+        deadline = time.monotonic() + FALLBACK_POST_CLICK_WAIT_MS / 1000
+        active = page
+        while True:
+            opened = [p for p in self.context.pages if p not in before_pages]
+            if opened and active is page:
+                active = opened[-1]
+                settle(active, timeout_ms=5000)
+            elif active.url != before_url:
+                settle(active, timeout_ms=5000)
+            outcome, detail = self._inspect_post_click(before_url, active)
+            if outcome in ("form", "needs_you"):
+                return outcome, active, detail
+            if time.monotonic() >= deadline:
+                return "no_application_form", active, detail
+            active.wait_for_timeout(250)
+
+    def _fallback_apply(self, page: Page) -> tuple[str, Page, str, list[ClickableElement]]:
+        elements, frame_by_idx = collect_clickable_elements(page)
+        pick = pick_apply_element(self.answerer.llm, elements, timeout=self.settings.llm_answer_timeout)
+        if pick.error:
+            print(f"  {pick.error}; falling back.")
+            return (
+                "no_application_form",
+                page,
+                f"no Apply button or form found ({pick.error})",
+                elements,
+            )
+        if pick.element is None:
+            if pick.reason:
+                print(f"  Apply fallback skipped ({pick.reason}).")
+            return "no_application_form", page, "", elements
+
+        frame = frame_by_idx.get(pick.element.index)
+        if frame is None:
+            return "no_application_form", page, "", elements
+        print(f"  Clicking fallback '{pick.element.text[:50]}'")
+        locator = frame.locator(f'[data-coop-apply-idx="{pick.element.index}"]')
+        outcome, after_page, detail = self._click_fallback_control(page, locator)
+        if outcome == "no_application_form":
+            return (
+                outcome,
+                after_page,
+                detail or "clicked Apply control but no application form appeared",
+                elements,
+            )
+        return outcome, after_page, detail, elements
 
     def _type_into(self, locator: Locator, value: str) -> bool:
         locator.scroll_into_view_if_needed()
@@ -524,10 +615,24 @@ class UOttawaCoopApplier:
         self._dialogs.clear()
         form_page = self._advance_to_form(page)
         if form_page is None:
-            result.status = ApplicationStatus.NO_APPLY_BUTTON
-            result.reason = "no Apply button or form found (closed, external, or selectors need calibration)"
-            result.screenshot = self._screenshot(page, posting, "no-form")
-            return result
+            current_page = self._last_advance_page or page
+            outcome, target_page, detail, elements = self._fallback_apply(current_page)
+            if outcome == "form":
+                form_page = target_page
+            elif outcome == "needs_you":
+                result.status = ApplicationStatus.NEEDS_YOU
+                result.reason = detail
+                result.screenshot = self._screenshot(target_page, posting, "needs-you")
+                return result
+            else:
+                result.status = ApplicationStatus.NO_APPLY_BUTTON
+                result.reason = (
+                    detail
+                    or "no Apply button or form found (closed, external, or selectors need calibration)"
+                )
+                result.screenshot = self._screenshot(target_page, posting, "no-form")
+                save_elements_json(Path(result.screenshot).with_suffix(".elements.json"), elements)
+                return result
 
         job = JobContext(posting.title, posting.company, posting.description)
         handled: set = set()

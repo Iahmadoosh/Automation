@@ -100,6 +100,8 @@ def build_summary(coop_log_dir: Path, outreach_dir: Path, day: date, deadline_da
                     summary.errors.append(f"{job}: {entry.get('reason', '')}".strip(": "))
                 elif status == "pdf_posting":
                     summary.needs_you.append(f"{job}: PDF posting, apply by its instructions")
+                elif status == "needs_you":
+                    summary.needs_you.append(f"{job}: {entry.get('reason') or 'needs your action'}"[:160])
                 elif status == "skipped_needs_review":
                     summary.needs_you.append(f"{job}: {entry.get('reason') or 'needs your review'}"[:160])
                 elif status == "submit_unconfirmed":
@@ -125,6 +127,7 @@ _STATUS_LABELS = (
     ("submitted", "Applied (submitted)"),
     ("dry_run_complete", "Filled, not submitted (dry run)"),
     ("declined_at_confirmation", "You declined at confirmation"),
+    ("needs_you", "Needs your action"),
     ("skipped_needs_review", "Skipped, needs your review"),
     ("skipped_eligibility", "Skipped, ineligible"),
     ("skipped_low_fit", "Skipped, low fit"),
