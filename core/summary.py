@@ -131,6 +131,7 @@ _STATUS_LABELS = (
     ("submit_unconfirmed", "Submitted but not confirmed, check the portal"),
     ("previewed", "Previewed"),
     ("already_applied", "Already applied"),
+    ("posting_closed", "Posting closed"),
     ("no_application_form", "No application form"),
     ("pdf_posting", "PDF postings"),
     ("error", "Errors"),

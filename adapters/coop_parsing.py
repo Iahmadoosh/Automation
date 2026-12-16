@@ -84,6 +84,46 @@ _UNAVAILABLE_EXPLICIT = re.compile(
     re.IGNORECASE,
 )
 _UNAVAILABLE_SHORT = re.compile(r"\bnot available\b", re.IGNORECASE)
+_CLOSED_POSTING_TEXT = re.compile(
+    r"\b(?:this\s+(?:job|posting|position|role|listing)\s+is\s+no\s+longer\s+available"
+    r"|(?:job|posting|position|role)\s+(?:is\s+)?no\s+longer\s+available)\b",
+    re.IGNORECASE,
+)
+_JOB_ID_QUERY_KEYS = frozenset(
+    {
+        "id",
+        "job",
+        "jobid",
+        "job_id",
+        "posting",
+        "postingid",
+        "posting_id",
+        "pid",
+        "gh_jid",
+        "reqid",
+        "req",
+        "jid",
+    }
+)
+_BOARD_ROOT_SEGMENTS = frozenset(
+    {
+        "jobs",
+        "job-board",
+        "jobboard",
+        "careers",
+        "career",
+        "openings",
+        "positions",
+        "opportunities",
+        "search",
+        "search-results",
+        "open-roles",
+        "open-positions",
+        "vacancies",
+    }
+)
+_BOARD_PARENT_SEGMENTS = frozenset({"job-board", "jobboard", "boards"})
+_CAREER_HOST_PREFIXES = ("careers.", "jobs.", "boards.", "apply.")
 _WINTER_2027_TITLE = re.compile(r"\bwinter\s+2027\b", re.IGNORECASE)
 WINTER_2027_REASON = "Winter 2027 posting: outside the Summer 2027, Fall 2027 and Winter 2028 terms"
 _DOCTORAL_ENROLMENT = re.compile(
@@ -107,6 +147,60 @@ def is_winter_2027_title(title: str) -> bool:
 def requires_doctoral_enrolment(text: str) -> bool:
     """True when posting text requires current enrolment in a doctorate or PhD program."""
     return bool(_DOCTORAL_ENROLMENT.search(text or ""))
+
+
+def _normalize_host(netloc: str) -> str:
+    host = netloc.split("@")[-1].split(":")[0].lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def is_job_board_root_redirect(requested_url: str, final_url: str) -> bool:
+    """True when opening a posting URL redirected to a company's job-board root."""
+    if not requested_url or not final_url:
+        return False
+    if canonical_href(requested_url) == canonical_href(final_url):
+        return False
+    req = urlsplit(requested_url)
+    fin = urlsplit(final_url)
+    if fin.scheme.lower() not in ("http", "https"):
+        return False
+    fin_query_keys = {k.lower() for k, _ in parse_qsl(fin.query, keep_blank_values=True)}
+    if fin_query_keys & _JOB_ID_QUERY_KEYS:
+        return False
+
+    fin_segments = [seg.lower() for seg in fin.path.split("/") if seg]
+    req_segments = [seg.lower() for seg in req.path.split("/") if seg]
+    same_host = _normalize_host(req.netloc) == _normalize_host(fin.netloc)
+
+    if not fin_segments:
+        fin_host = fin.netloc.split(":")[0].lower()
+        return (same_host and bool(req_segments)) or fin_host.startswith(_CAREER_HOST_PREFIXES)
+
+    last = fin_segments[-1]
+    if last in _BOARD_ROOT_SEGMENTS:
+        return True
+    if (
+        len(fin_segments) >= 2
+        and fin_segments[-2] in _BOARD_PARENT_SEGMENTS
+        and not any(ch.isdigit() for ch in last)
+    ):
+        return True
+    return (
+        same_host
+        and len(fin_segments) == 1
+        and len(fin_segments) < len(req_segments)
+        and req_segments[:1] == fin_segments
+        and not any(ch.isdigit() for ch in last)
+    )
+
+
+def closed_posting_reason(requested_url: str, final_url: str, body_text: str) -> str | None:
+    """Short reason when an opened posting is closed or redirected to the job board; else None."""
+    if _CLOSED_POSTING_TEXT.search(body_text or ""):
+        return "This job is no longer available"
+    if is_job_board_root_redirect(requested_url, final_url):
+        return f"redirected to job board ({final_url})"
+    return None
 
 
 def unreadable_posting_reason(http_status: int | None, title: str, text: str) -> str | None:

@@ -9,9 +9,11 @@ from adapters.coop_parsing import (
     FormField,
     Posting,
     canonical_href,
+    closed_posting_reason,
     enforce_limits,
     group_by_location,
     group_radios,
+    is_job_board_root_redirect,
     is_winter_2027_title,
     map_posting,
     match_options,
@@ -319,3 +321,46 @@ def test_requires_doctoral_enrolment():
     )
     assert not requires_doctoral_enrolment("Work alongside fellow doctoral candidates on research projects.")
     assert not requires_doctoral_enrolment("PhD preferred; strong Python skills required.")
+
+
+def test_closed_posting_reason_and_board_root_redirect():
+    assert (
+        closed_posting_reason(
+            "https://index.test/job/60",
+            "https://index.test/job/60",
+            "Toast: This job is no longer available. Join the team.",
+        )
+        == "This job is no longer available"
+    )
+    assert is_job_board_root_redirect(
+        "https://app.careerpuck.com/job-board/lyft/job/12345",
+        "https://app.careerpuck.com/job-board/lyft",
+    )
+    assert is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://careers.acme.test/jobs",
+    )
+    assert is_job_board_root_redirect(
+        "https://boards.greenhouse.io/acme/jobs/12345",
+        "https://boards.greenhouse.io/acme",
+    )
+    assert not is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://index.test/job/61",
+    )
+    assert not is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://apply.careers.acme.test/careers?pid=200067926",
+    )
+    assert not is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://careers.acme.test/jobs/200067926",
+    )
+    assert (
+        closed_posting_reason(
+            "https://index.test/job/61",
+            "https://careers.acme.test/jobs/200067926",
+            "Software Developer Intern. Build Python tools.",
+        )
+        is None
+    )

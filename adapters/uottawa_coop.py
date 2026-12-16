@@ -26,6 +26,7 @@ from adapters.coop_parsing import (
     Posting,
     RadioGroup,
     canonical_href,
+    closed_posting_reason,
     group_by_location,
     group_radios,
     is_winter_2027_title,
@@ -159,6 +160,7 @@ class ApplicationStatus(StrEnum):
     DECLINED = "declined_at_confirmation"
     ALREADY_APPLIED = "already_applied"
     NO_APPLY_BUTTON = "no_application_form"
+    POSTING_CLOSED = "posting_closed"
     PDF_POSTING = "pdf_posting"
     SKIPPED_NEEDS_REVIEW = "skipped_needs_review"
     SKIPPED_LOW_FIT = "skipped_low_fit"
@@ -285,6 +287,7 @@ class UOttawaCoopApplier:
         self._board_url = ""
         self._current_term = ""
         self._last_http_status: int | None = None
+        self._last_requested_url = ""
         self._dialogs: list[str] = []
         self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
         self.on_progress: Callable[[], None] | None = None  # e.g. keeps the run lock fresh
@@ -345,13 +348,15 @@ class UOttawaCoopApplier:
     def _open_card(self, card: JobCard) -> Page:
         board = self._board
         self._last_http_status = None
+        self._last_requested_url = ""
         # Re-scrape so data-coop-card tags are fresh even after the board re-rendered.
         current = next((c for c in self.navigator.scrape_cards(board) if c.key == card.key), None)
         if current is None:
             raise LayoutChangedError("Listing is no longer on the filtered board.")
         if canonical_href(current.href):
             work = self.context.new_page()
-            self._last_http_status = goto_with_backoff(work, urljoin(board.url, current.href))
+            self._last_requested_url = urljoin(board.url, current.href)
+            self._last_http_status = goto_with_backoff(work, self._last_requested_url)
             settle(work)
         else:
             work = click_and_follow(self.context, board, board.locator(f'[data-coop-card="{current.idx}"]'))
@@ -698,9 +703,13 @@ class UOttawaCoopApplier:
         interrupted = False
         try:
             work = self._open_card(card)
-            unreadable = unreadable_posting_reason(
-                self._last_http_status, work.title(), work.inner_text("body")
-            )
+            body_text = work.inner_text("body")
+            closed = closed_posting_reason(self._last_requested_url, work.url, body_text)
+            if closed:
+                result.status = ApplicationStatus.POSTING_CLOSED
+                result.reason = closed
+                return result
+            unreadable = unreadable_posting_reason(self._last_http_status, work.title(), body_text)
             if unreadable:
                 result.status = ApplicationStatus.ERROR
                 result.reason = f"couldn't open posting: {unreadable}"

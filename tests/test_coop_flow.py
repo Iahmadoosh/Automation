@@ -664,3 +664,64 @@ def test_doctoral_eligibility_skips_undergrad_and_allows_phd(portal, tmp_path):
     assert phd_results[0].fit_score == 85
     assert phd_results[0].cv_path.endswith("cv.pdf")
     assert spy_fit.seen == ["Research Intern"]
+
+
+def test_closed_postings_skip_fit_and_cv_for_message_and_board_redirect(portal, tmp_path):
+    from engine.cv import CvMaker, parse_master
+    from engine.fit import FitResult
+
+    class SpyFitChecker:
+        min_fit = 60
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def evaluate(self, posting):
+            self.calls += 1
+            return FitResult(score=90, reasons=("match",), red_flags=(), source="llm")
+
+    bot, fake = portal
+    fake.cards_by_term = {
+        "w27": [
+            {"id": 60, "title": "Closed Message Intern", "org": "RideCo", "loc": "Ottawa, ON"},
+            {"id": 61, "title": "Redirected Board Intern", "org": "RideCo", "loc": "Ottawa, ON"},
+        ]
+    }
+    fake.posting_overrides = {
+        60: (
+            200,
+            "<html><body><div class='toast'>This job is no longer available</div>"
+            "<h1>Join the team</h1><a href='/apply'>Apply now</a></body></html>",
+        ),
+        61: (
+            200,
+            "<html><body><script>window.location.replace("
+            "'https://careers.rideco.test/job-board/rideco');</script></body></html>",
+        ),
+    }
+    bot.context.route(
+        "https://careers.rideco.test/**",
+        lambda r: r.fulfill(
+            status=200,
+            content_type="text/html",
+            body="<html><body><h1>Join the team</h1><ul><li>Accountant</li></ul></body></html>",
+        ),
+    )
+
+    master = parse_master({"name": "Jane", "projects": [{"name": "Bot", "bullets": ["Built a bot"]}]})
+    cv_dir = tmp_path / "cvs"
+    bot.cv_maker = CvMaker(master, None, cv_dir, lambda html, p: p.write_bytes(b"%PDF") and 1)
+    spy_fit = SpyFitChecker()
+    bot.fit_checker = spy_fit
+
+    results = {r.title: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    msg_res = results["Closed Message Intern"]
+    redir_res = results["Redirected Board Intern"]
+    assert msg_res.status is ApplicationStatus.POSTING_CLOSED
+    assert "no longer available" in msg_res.reason.lower()
+    assert msg_res.fit_score is None and msg_res.cv_path == ""
+    assert redir_res.status is ApplicationStatus.POSTING_CLOSED
+    assert "redirected to job board" in redir_res.reason.lower()
+    assert redir_res.fit_score is None and redir_res.cv_path == ""
+    assert spy_fit.calls == 0
+    assert not cv_dir.exists()
