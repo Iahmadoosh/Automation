@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -7,13 +8,17 @@ from adapters.uottawa_coop import ApplicationResult, ApplicationStatus
 from core.config import CvSettings
 from core.notify import TelegramNotifier
 from engine.cover_letter import (
+    TONE_PHRASES,
     CoverLetterMaker,
+    _split_sentences,
     build_cover_letter_request,
     check_letter_sentence,
+    clean_title,
     cover_letter_text,
     generate_cover_letter,
     make_cover_letter_llm,
     render_cover_letter_html,
+    template_cover_letter,
 )
 from engine.cv import CvMaker, JobPosting, parse_master
 from tests.fake_telegram import CHAT, TOKEN, FakeTelegram
@@ -244,3 +249,66 @@ def test_phone_approval_sends_cover_letter_with_cv(tmp_path: Path):
 
     assert decision.approved
     assert fake.documents == ["cv.pdf", "cover_letter.pdf", "pre-submit.png"]
+
+
+def test_senior_sounding_phrases_are_dropped_and_recorded(tmp_path: Path):
+    system, _ = build_cover_letter_request(MASTER, JOB)
+    for phrase in TONE_PHRASES:
+        assert phrase in system
+        problem = check_letter_sentence(f"In Job Bot, {phrase} Python and pytest.", MASTER, JOB)
+        assert problem and problem.startswith("tone"), phrase
+    assert check_letter_sentence("In Job Bot, I wrote 60 tests with pytest.", MASTER, JOB) is None
+
+    llm = FakeLLM(
+        {
+            "paragraphs": [
+                "I'm a co-op student at University of Ottawa. I bring years of experience in Python.",
+                "In Job Bot, I wrote 60 tests with pytest. I am confident I can leverage Playwright.",
+                "I want to learn how Acme tests its web portal. Thank you for your time.",
+            ]
+        }
+    )
+    out = CoverLetterMaker(MASTER, llm).make(JOB, date(2026, 12, 15), tmp_path)
+    text = out.txt.read_text(encoding="utf-8")
+    assert "I bring" not in text and "I am confident" not in text
+    assert "60 tests" in text and "I want to learn" in text
+
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    tone = [w for w in report["cover_letter_warnings"] if "tone" in w]
+    assert len(tone) == 2
+    assert "I bring years of experience" in tone[0] and "I am confident" in tone[1]
+    assert all(w in report["warnings"] for w in tone)
+
+
+def test_bilingual_title_keeps_english_part_once():
+    assert (
+        clean_title("Développeur logiciel stagiaire; Software Developer Intern")
+        == "Software Developer Intern"
+    )
+    assert (
+        clean_title("Software Developer Intern; Développeur logiciel stagiaire")
+        == "Software Developer Intern"
+    )
+    assert clean_title("Analyste de données; Analyste des systèmes") == "Analyste de données"
+    assert clean_title("QA Automation Intern") == "QA Automation Intern"
+
+    job = replace(JOB, title="Stagiaire en automatisation; QA Automation Intern")
+    llm = FakeLLM({"paragraphs": ["I'm applying for the QA Automation Intern role at Acme."]})
+    for letter in (generate_cover_letter(MASTER, job, None), generate_cover_letter(MASTER, job, llm)):
+        joined = " ".join(letter.paragraphs)
+        assert joined.count("QA Automation Intern") == 1
+        assert "Stagiaire" not in joined and ";" not in joined
+    _, user_prompt = build_cover_letter_request(MASTER, replace(job, title=clean_title(job.title)))
+    assert "Job title: QA Automation Intern\n" in user_prompt
+
+
+def test_template_fallback_uses_student_voice():
+    letter = template_cover_letter(MASTER, JOB)
+    joined = " ".join(letter.paragraphs)
+    assert joined.startswith("I'm a co-op student in the BSc Computer Science program")
+    assert joined.count("QA Automation Intern") == 1
+    assert "Job Bot" in joined and "Sales Associate" not in joined  # one related project, not the job
+    assert "I can already work with" in joined and "I want to learn" in joined
+    for sentence in (s for p in letter.paragraphs for s in _split_sentences(p)):
+        assert check_letter_sentence(sentence, MASTER, JOB) is None, sentence
+        assert len(sentence.split()) <= 20, sentence

@@ -8,7 +8,7 @@ GEMINI_API_KEY is configured, falling back to a factual template letter otherwis
 import json
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
@@ -16,7 +16,6 @@ from core.config import CvSettings
 from engine.cv import (
     _STOP,
     _TERM,
-    Item,
     JobPosting,
     MasterResume,
     _contact_html,
@@ -202,16 +201,37 @@ _FILLER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bleverage\s+my\s+passion\b", re.IGNORECASE),
 )
 
+# Phrases that make a student sound like a senior engineer; a sentence containing one is dropped.
+TONE_PHRASES = (
+    "I bring",
+    "drives",
+    "aligns with",
+    "proven",
+    "expert",
+    "leverage",
+    "passionate",
+    "years of experience",
+    "I am confident",
+    "I would be a valuable addition",
+)
+_TONE_PATTERNS = tuple(re.compile(rf"\b{re.escape(p)}\b", re.IGNORECASE) for p in TONE_PHRASES)
+
 COVER_LETTER_SYSTEM_PROMPT = (
-    "You write concise, factual, one-page cover letters for a university co-op student.\n"
+    "You write short, one-page cover letters for a university co-op student, in the student's own "
+    "voice.\n"
     'Return ONLY a JSON object: {"paragraphs": ["<p1>", "<p2>", "<p3>"]}.\n'
-    "Structure (exactly 3 short paragraphs, 250 to 380 words total):\n"
-    "1. Paragraph 1: name the exact job title and company, and briefly state the student's current "
-    "program/background from the master resume.\n"
-    "2. Paragraph 2: connect 2 or 3 real experiences or projects from the master resume to what the "
-    "job posting asks for.\n"
-    "3. Paragraph 3: state why this company and role fit the student's work, grounded ONLY in details "
-    "present in the job posting description.\n"
+    "Voice: an eager, plain and honest student. Use short sentences. Describe the student as "
+    '"I\'m a second-year Computer Science student" or "I\'m a co-op student". Talk about projects, '
+    "coursework and what the student learned. Never claim professional experience, seniority or "
+    "expertise.\n"
+    "Never use these words or phrases: " + ", ".join(f'"{p}"' for p in TONE_PHRASES) + ".\n"
+    "Structure (exactly 3 short paragraphs, 180 to 300 words total):\n"
+    "1. Paragraph 1: the self-description, then the job title and company. Use the job title exactly "
+    'once in the whole letter; after that say "this role".\n'
+    "2. Paragraph 2: one concrete project from the master resume that relates to the posting: what "
+    "the student built, and what they can already do because of it.\n"
+    "3. Paragraph 3: what the student wants to learn in this role, grounded ONLY in details present "
+    "in the job posting description. End with a short thank-you.\n"
     "Strict factual rules:\n"
     "- Every number, tool, language, framework, project, and employer named MUST appear in the master "
     "resume (except the target job title and company name).\n"
@@ -248,6 +268,19 @@ def make_cover_letter_llm(settings: CvSettings) -> LLMClient | None:
         print("[Cover Letter] GEMINI_API_KEY is missing; using plain template cover letter fallback.")
         return None
     return GeminiLLM(settings.gemini_api_key, settings.gemini_model)
+
+
+_FRENCH = re.compile(
+    r"[àâçéèêëîïôûùüÿœ]|\b(?:stagiaire|étudiant|etudiant|développeur|developpeur|programmeur|logiciel|"
+    r"informatique|analyste|adjoint|conseiller|de|des|du|en|et|la|le|les)\b",
+    re.IGNORECASE,
+)
+
+
+def clean_title(title: str) -> str:
+    """Bilingual 'French; English' postings: keep the English half, else the part before the ';'."""
+    parts = [p.strip() for p in title.split(";") if p.strip()]
+    return next((p for p in parts if not _FRENCH.search(p)), parts[0]) if parts else title.strip()
 
 
 def build_cover_letter_request(master: MasterResume, job: JobPosting) -> tuple[str, str]:
@@ -370,6 +403,10 @@ def check_letter_sentence(sentence: str, master: MasterResume, job: JobPosting) 
         match = pattern.search(sentence)
         if match:
             return f"generic filler ({match.group(0)!r})"
+    for pattern in _TONE_PATTERNS:
+        match = pattern.search(sentence)
+        if match:
+            return f"tone: sounds like an experienced engineer ({match.group(0)!r})"
 
     masked = _mask_literal(sentence, (job.title, job.company))
     resume_numbers = _numbers(master.full_text)
@@ -400,12 +437,6 @@ def _split_sentences(paragraph: str) -> list[str]:
 # ----------------------------------------------------------------------------- template fallback
 
 
-def _top_items(master: MasterResume, job: JobPosting, limit: int = 3) -> list[Item]:
-    job_words = _words(f"{job.title} {job.description}") - _STOP
-    scored = sorted(master.all_items, key=lambda it: -_relevance(it.text, job_words))
-    return scored[:limit]
-
-
 def _matching_skills(master: MasterResume, job: JobPosting, limit: int = 5) -> list[str]:
     job_words = _words(f"{job.title} {job.description}")
     matched = [s for s in master.all_skills if _words(s) and _words(s) <= job_words]
@@ -413,52 +444,38 @@ def _matching_skills(master: MasterResume, job: JobPosting, limit: int = 5) -> l
 
 
 def template_cover_letter(master: MasterResume, job: JobPosting) -> CoverLetter:
-    """Factual, deterministic 3-paragraph cover letter built strictly from master resume and job."""
+    """Factual 3-paragraph letter in a student's voice, built strictly from master resume and job."""
     edu = master.education[0] if master.education else {}
     degree = str(edu.get("degree", "")).strip()
     school = str(edu.get("school", "")).strip()
     if degree and school:
-        p1 = (
-            f"I am applying for the {job.title} position at {job.company}. "
-            f"I am a {degree} student at {school}."
-        )
-    elif master.summary:
-        p1 = f"I am applying for the {job.title} position at {job.company}. {master.summary}"
+        intro = f"I'm a co-op student in the {degree} program at {school}."
+    elif school:
+        intro = f"I'm a co-op student at {school}."
     else:
-        p1 = f"I am applying for the {job.title} position at {job.company}."
+        intro = "I'm a co-op student."
+    p1 = f"{intro} I'm applying for the {job.title} position at {job.company}."
 
-    items = _top_items(master, job, limit=3)
+    projects = list(master.projects) or list(master.all_items)
+    job_words = _words(f"{job.title} {job.description}") - _STOP
+    project = max(projects, key=lambda it: _relevance(it.text, job_words)) if projects else None
     p2_parts: list[str] = []
-    for item in items[:2]:
-        detail = item.bullets[0].rstrip(".") if item.bullets else ""
-        if item in master.experience and item.subheading:
-            lead = f"As a {item.heading} at {item.subheading}"
-        elif item.subheading:
-            lead = f"In my {item.heading} project ({item.subheading})"
-        else:
-            lead = f"In my {item.heading} project"
-        p2_parts.append(f"{lead}, I {detail[0].lower() + detail[1:]}." if detail else f"{lead}.")
-    if len(items) >= 3 and items[2].bullets:
-        extra = items[2]
-        detail = extra.bullets[0].rstrip(".")
-        p2_parts.append(f"Through {extra.heading}, I also {detail[0].lower() + detail[1:]}.")
+    if project:
+        p2_parts.append(f"One project I worked on is {project.heading}.")
+        details = [b.strip().rstrip(".") for b in project.bullets]
+        kept = [d for d in details if d and not any(t.search(d) for t in _TONE_PATTERNS)][:2]
+        for lead, detail in zip(("In it, I", "I also"), kept, strict=False):
+            p2_parts.append(f"{lead} {detail[0].lower() + detail[1:]}.")
     skills = _matching_skills(master, job)
     if skills:
-        p2_parts.append(f"My technical background includes {', '.join(skills)}.")
-    p2 = " ".join(p2_parts) or (master.summary or "My resume outlines my relevant coursework and projects.")
+        listed = ", ".join(skills[:-1]) + " and " + skills[-1] if len(skills) > 1 else skills[0]
+        p2_parts.append(f"I can already work with {listed}.")
+    p2 = " ".join(p2_parts) or "My resume lists my coursework and projects."
 
-    if skills:
-        p3 = (
-            f"The {job.title} role at {job.company} aligns directly with my experience using "
-            f"{', '.join(skills[:4])}. Thank you for your time and consideration, and I welcome the "
-            f"opportunity to discuss how my background fits this position."
-        )
-    else:
-        p3 = (
-            f"The {job.title} role at {job.company} aligns with the technical work outlined in my resume. "
-            f"Thank you for your time and consideration, and I welcome the opportunity to discuss my "
-            f"qualifications for this position."
-        )
+    p3 = (
+        f"In this role, I want to learn how a team at {job.company} plans, builds and tests its work. "
+        "Thank you for your time."
+    )
     return CoverLetter(paragraphs=[p1, p2, p3], source="template")
 
 
@@ -466,6 +483,7 @@ def generate_cover_letter(
     master: MasterResume, job: JobPosting, llm: LLMClient | None, timeout: float = 120
 ) -> CoverLetter:
     """Write a fact-checked 3-paragraph cover letter via Gemini, or fall back to template."""
+    job = replace(job, title=clean_title(job.title))
     fallback = template_cover_letter(master, job)
     if llm is None:
         msg = "Cover letter: Gemini unavailable or GEMINI_API_KEY missing; used plain template letter."
