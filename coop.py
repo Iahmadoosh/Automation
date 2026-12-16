@@ -20,7 +20,8 @@ from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
 
 from adapters.coop_approval import TelegramApprover, auto_approve
 from adapters.coop_selectors import load_selectors
@@ -271,6 +272,9 @@ def _run(
             )
             finished = True
             bot.save_session()  # refresh rolling SSO cookies
+    except KeyboardInterrupt:
+        print("\nRun stopped by you. Progress so far is saved.")
+        return 130
     except RunLockedError as exc:
         print(f"\nNot started: {exc}")
         _alert(notifier, f"Co-op run not started: {_short_reason(exc)}")
@@ -310,6 +314,16 @@ def _run(
         lines += [f"- {r.title} @ {r.company or '?'}" for r in unconfirmed]
     _alert(notifier, "\n".join(lines))
     return 0
+
+
+def _close_browser(browser: Browser | None) -> None:
+    if browser is None:
+        return
+    try:
+        browser.close()
+    except PlaywrightError as exc:
+        first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        print(f"Browser close failed: {first}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -377,65 +391,84 @@ def main(argv: list[str] | None = None) -> int:
             timeout=settings.llm_answer_timeout,
         )
 
-    with sync_playwright() as p:
-        headless = (settings.headless or unattended) and args.command == "run"
-        browser = p.chromium.launch(headless=headless, slow_mo=50)
-        state = str(settings.auth_path) if settings.auth_path.exists() else None
-        context = browser.new_context(storage_state=state, viewport={"width": 1366, "height": 900})
-        page = context.new_page()
-        cv_maker = None
-        if cv_parts:
-            cv_settings, master, cv_llm = cv_parts
-            pdf_browser = p.chromium.launch(headless=True)  # PDF printing needs headless Chromium
-            pdf_renderer = make_pdf_renderer(pdf_browser)
-            cover_llm = make_cover_letter_llm(cv_settings)
-            cover_maker = CoverLetterMaker(master, cover_llm, pdf_renderer)
-            cv_maker = CvMaker(
-                master,
-                cv_llm,
-                cv_settings.out_dir,
-                pdf_renderer,
-                cv_settings.max_projects,
-                cv_settings.style,
-                cover_letter_maker=cover_maker,
+    exit_code: int | None = None
+    try:
+        with sync_playwright() as p:
+            headless = (settings.headless or unattended) and args.command == "run"
+            browser = p.chromium.launch(headless=headless, slow_mo=50)
+            pdf_browser: Browser | None = None
+            state = str(settings.auth_path) if settings.auth_path.exists() else None
+            context = browser.new_context(storage_state=state, viewport={"width": 1366, "height": 900})
+            page = context.new_page()
+            cv_maker = None
+            if cv_parts:
+                cv_settings, master, cv_llm = cv_parts
+                pdf_browser = p.chromium.launch(headless=True)  # PDF printing needs headless Chromium
+                pdf_renderer = make_pdf_renderer(pdf_browser)
+                cover_llm = make_cover_letter_llm(cv_settings)
+                cover_maker = CoverLetterMaker(master, cover_llm, pdf_renderer)
+                cv_maker = CvMaker(
+                    master,
+                    cv_llm,
+                    cv_settings.out_dir,
+                    pdf_renderer,
+                    cv_settings.max_projects,
+                    cv_settings.style,
+                    cover_letter_maker=cover_maker,
+                )
+                print(
+                    f"Tailored CVs on ({cv_llm.name if cv_llm else 'keyword matching'}, "
+                    f"style: {cv_settings.style}); "
+                    f"cover letters via {cover_llm.name if cover_llm else 'plain template fallback'}."
+                )
+            bot = UOttawaCoopApplier(
+                context,
+                page,
+                settings,
+                selectors,
+                profile,
+                answerer,
+                confirm=(lambda _: False) if unattended else None,  # never input() when nobody is there
+                interactive=not headless,
+                cv_maker=cv_maker,
+                approver=approver,
+                fit_checker=fit_checker,
             )
-            print(
-                f"Tailored CVs on ({cv_llm.name if cv_llm else 'keyword matching'}, "
-                f"style: {cv_settings.style}); "
-                f"cover letters via {cover_llm.name if cover_llm else 'plain template fallback'}."
-            )
-        bot = UOttawaCoopApplier(
-            context,
-            page,
-            settings,
-            selectors,
-            profile,
-            answerer,
-            confirm=(lambda _: False) if unattended else None,  # never input() when nobody is there
-            interactive=not headless,
-            cv_maker=cv_maker,
-            approver=approver,
-            fit_checker=fit_checker,
-        )
-        try:
-            if args.command == "login":
-                bot.login()
-                return 0
-            if args.command == "inspect":
-                _inspect(page, settings, args.url)
-                return 0
-            return _run(bot, args, settings, label, notifier)
-        except SessionExpiredError as exc:
-            print(f"\nSession expired: {exc}")
-            return 3
-        except IndexLoginError as exc:
-            print(f"\nIndEX login failed: {exc}")
-            return 3
-        except LayoutChangedError as exc:
-            print(f"\nPortal layout mismatch: {exc}")
-            return 4
-        finally:
-            browser.close()
+            try:
+                if args.command == "login":
+                    bot.login()
+                    exit_code = 0
+                elif args.command == "inspect":
+                    _inspect(page, settings, args.url)
+                    exit_code = 0
+                else:
+                    exit_code = _run(bot, args, settings, label, notifier)
+                return exit_code
+            except KeyboardInterrupt:
+                print("\nRun stopped by you. Progress so far is saved.")
+                exit_code = 130
+                return exit_code
+            except SessionExpiredError as exc:
+                print(f"\nSession expired: {exc}")
+                return 3
+            except IndexLoginError as exc:
+                print(f"\nIndEX login failed: {exc}")
+                return 3
+            except LayoutChangedError as exc:
+                print(f"\nPortal layout mismatch: {exc}")
+                return 4
+            finally:
+                _close_browser(browser)
+                _close_browser(pdf_browser)
+    except KeyboardInterrupt:
+        print("\nRun stopped by you. Progress so far is saved.")
+        return 130
+    except PlaywrightError as exc:
+        if exit_code == 130:
+            first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            print(f"Browser close failed: {first}")
+            return 130
+        raise
 
 
 if __name__ == "__main__":

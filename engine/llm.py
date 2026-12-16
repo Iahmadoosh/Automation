@@ -6,6 +6,7 @@
 
 import json
 import re
+import time
 from collections.abc import Callable
 from typing import Protocol
 
@@ -15,6 +16,8 @@ from core.config import CvSettings
 from core.errors import ConfigError
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_RETRY_STATUSES = frozenset({429, 503})
+GEMINI_RETRY_DELAYS = (5, 15)  # 3 attempts total: wait 5s before attempt 2, 15s before attempt 3
 _REASONING_TYPES = ("reasoning", "thinking", "thought")
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
@@ -125,12 +128,14 @@ class GeminiLLM:
         model: str,
         post: Callable[..., requests.Response] = requests.post,
         json_output: bool = True,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.name = f"gemini:{model}"
         self.model = model
         self._api_key = api_key
         self._post = post
         self.json_output = json_output
+        self._sleep = sleep
 
     def query(self, system_prompt: str, user_input: str, timeout: float = 180) -> str:
         body: dict = {
@@ -139,18 +144,29 @@ class GeminiLLM:
         }
         if self.json_output:
             body["generationConfig"] = {"responseMimeType": "application/json"}
-        try:
-            # The key goes in a header, never in the URL, so it can't leak into error messages.
-            response = self._post(
-                GEMINI_URL.format(model=self.model),
-                headers={"x-goog-api-key": self._api_key, "Content-Type": "application/json"},
-                json=body,
-                timeout=timeout,
-            )
-        except requests.RequestException as exc:
-            print(f"[Gemini] Could not reach the API ({type(exc).__name__}).")
-            return ""
-        if response.status_code != 200:
+        total_attempts = len(GEMINI_RETRY_DELAYS) + 1
+        for attempt in range(1, total_attempts + 1):
+            try:
+                # The key goes in a header, never in the URL, so it can't leak into error messages.
+                response = self._post(
+                    GEMINI_URL.format(model=self.model),
+                    headers={"x-goog-api-key": self._api_key, "Content-Type": "application/json"},
+                    json=body,
+                    timeout=timeout,
+                )
+            except requests.RequestException as exc:
+                print(f"[Gemini] Could not reach the API ({type(exc).__name__}).")
+                return ""
+            if response.status_code == 200:
+                break
+            if response.status_code in GEMINI_RETRY_STATUSES and attempt < total_attempts:
+                delay = GEMINI_RETRY_DELAYS[attempt - 1]
+                print(
+                    f"[Gemini] HTTP {response.status_code}, retrying in {delay}s "
+                    f"(attempt {attempt + 1} of {total_attempts})"
+                )
+                self._sleep(delay)
+                continue
             try:
                 detail = response.json().get("error", {}).get("message", "")
             except ValueError:

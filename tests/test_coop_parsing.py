@@ -12,6 +12,7 @@ from adapters.coop_parsing import (
     enforce_limits,
     group_by_location,
     group_radios,
+    is_winter_2027_title,
     map_posting,
     match_options,
     parse_card,
@@ -290,3 +291,14 @@ def test_unreadable_posting_reason():
     assert unreadable_posting_reason(200, "Posting", "Build Python tools. Posting closed.") is None
     long_desc = "Build Python APIs. " * 60 + "On-site parking is not available."
     assert unreadable_posting_reason(200, "Software Intern", long_desc) is None
+
+
+def test_is_winter_2027_title():
+    assert is_winter_2027_title("Software Developer Intern (Winter 2027)")
+    assert is_winter_2027_title("Data Engineer - WINTER   2027")
+    assert is_winter_2027_title(
+        "Stagiaire développeur (Hiver 2027) / Software Developer Intern (Winter 2027)"
+    )
+    assert not is_winter_2027_title("Software Developer Intern (Winter 2028)")
+    assert not is_winter_2027_title("Software Developer Intern (Summer 2027)")
+    assert not is_winter_2027_title("Software Developer Intern (Fall 2027)")

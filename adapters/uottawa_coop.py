@@ -16,6 +16,7 @@ from playwright.sync_api import Error as PlaywrightError
 
 from adapters.browser_utils import click_and_follow, first_visible, goto_with_backoff, settle
 from adapters.coop_parsing import (
+    WINTER_2027_REASON,
     DocumentPrefs,
     FieldAction,
     FieldPlan,
@@ -26,6 +27,7 @@ from adapters.coop_parsing import (
     canonical_href,
     group_by_location,
     group_radios,
+    is_winter_2027_title,
     map_posting,
     plan_field,
     unreadable_posting_reason,
@@ -683,9 +685,14 @@ class UOttawaCoopApplier:
         if card.key in state.applied or card.legacy_key in state.applied:
             return ApplicationResult.for_card(group, card, ApplicationStatus.ALREADY_APPLIED, term=term)
         result = ApplicationResult.for_card(group, card, ApplicationStatus.DRY_RUN, term=term)
+        if is_winter_2027_title(card.title):
+            result.status = ApplicationStatus.SKIPPED_LOW_FIT
+            result.reason = WINTER_2027_REASON
+            return result
         if _PDF_POSTING.search(card.href):
             return self._save_pdf_posting(card, result)
         work = None
+        interrupted = False
         try:
             work = self._open_card(card)
             unreadable = unreadable_posting_reason(
@@ -698,6 +705,10 @@ class UOttawaCoopApplier:
                 return result
             posting = self.read_posting(work, card)
             result.job_id, result.deadline = posting.job_id, posting.deadline
+            if is_winter_2027_title(posting.title):
+                result.status = ApplicationStatus.SKIPPED_LOW_FIT
+                result.reason = WINTER_2027_REASON
+                return result
             if not self._check_fit(posting, result):
                 return result
             self._make_cv(posting, result)
@@ -711,6 +722,9 @@ class UOttawaCoopApplier:
             if result.status is ApplicationStatus.SUBMITTED:
                 state.applied.add(card.key)
                 self._save_applied(state.applied)
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         except (SessionExpiredError, IndexLoginError):
             raise
         except (PlaywrightError, LayoutChangedError) as exc:
@@ -723,7 +737,8 @@ class UOttawaCoopApplier:
             )
             result.screenshot = self.capture_failure(work or self._board, card.title)
         finally:
-            self._return_to_board(work)
+            if not interrupted:
+                self._return_to_board(work)
         return result
 
     def _process_group(
