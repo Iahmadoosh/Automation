@@ -126,6 +126,7 @@ _STATUS_LABELS = (
     ("dry_run_complete", "Filled, not submitted (dry run)"),
     ("declined_at_confirmation", "You declined at confirmation"),
     ("skipped_needs_review", "Skipped, needs your review"),
+    ("skipped_eligibility", "Skipped, ineligible"),
     ("skipped_low_fit", "Skipped, low fit"),
     ("submit_unconfirmed", "Submitted but not confirmed, check the portal"),
     ("previewed", "Previewed"),

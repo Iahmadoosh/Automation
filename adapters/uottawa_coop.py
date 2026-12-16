@@ -16,6 +16,7 @@ from playwright.sync_api import Error as PlaywrightError
 
 from adapters.browser_utils import click_and_follow, first_visible, goto_with_backoff, settle
 from adapters.coop_parsing import (
+    DOCTORAL_ELIGIBILITY_REASON,
     WINTER_2027_REASON,
     DocumentPrefs,
     FieldAction,
@@ -30,11 +31,12 @@ from adapters.coop_parsing import (
     is_winter_2027_title,
     map_posting,
     plan_field,
+    requires_doctoral_enrolment,
     unreadable_posting_reason,
 )
 from adapters.coop_selectors import CoopSelectors
 from adapters.uottawa_index import IndexNavigator
-from core.config import CoopSettings
+from core.config import DEFAULT_EDUCATION_LEVEL, CoopSettings
 from core.errors import IndexLoginError, LayoutChangedError, SessionExpiredError
 from core.throttle import RateLimiter, Throttle
 from engine.cv import CvMaker, JobPosting
@@ -160,6 +162,7 @@ class ApplicationStatus(StrEnum):
     PDF_POSTING = "pdf_posting"
     SKIPPED_NEEDS_REVIEW = "skipped_needs_review"
     SKIPPED_LOW_FIT = "skipped_low_fit"
+    SKIPPED_ELIGIBILITY = "skipped_eligibility"
     SUBMIT_UNCONFIRMED = "submit_unconfirmed"
     ERROR = "error"
 
@@ -708,6 +711,14 @@ class UOttawaCoopApplier:
             if is_winter_2027_title(posting.title):
                 result.status = ApplicationStatus.SKIPPED_LOW_FIT
                 result.reason = WINTER_2027_REASON
+                return result
+            education_level = (
+                str(self.profile.get("education_level") or DEFAULT_EDUCATION_LEVEL).strip().lower()
+            )
+            eligibility_text = "\n".join(filter(None, (posting.level, posting.description)))
+            if education_level != "phd" and requires_doctoral_enrolment(eligibility_text):
+                result.status = ApplicationStatus.SKIPPED_ELIGIBILITY
+                result.reason = DOCTORAL_ELIGIBILITY_REASON
                 return result
             if not self._check_fit(posting, result):
                 return result

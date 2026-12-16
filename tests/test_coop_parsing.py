@@ -18,6 +18,7 @@ from adapters.coop_parsing import (
     parse_card,
     parse_limits,
     plan_field,
+    requires_doctoral_enrolment,
     unreadable_posting_reason,
 )
 
@@ -302,3 +303,19 @@ def test_is_winter_2027_title():
     assert not is_winter_2027_title("Software Developer Intern (Winter 2028)")
     assert not is_winter_2027_title("Software Developer Intern (Summer 2027)")
     assert not is_winter_2027_title("Software Developer Intern (Fall 2027)")
+
+
+def test_requires_doctoral_enrolment():
+    excerpt = (
+        "Required Qualifications: Currently enrolled in a Doctorate Degree program "
+        "in Computer Science, Artificial Intelligence, Machine Learning, or a related STEM field."
+    )
+    assert requires_doctoral_enrolment(excerpt)
+    assert requires_doctoral_enrolment("Must be currently enrolled in a Ph.D. program in CS.")
+    assert requires_doctoral_enrolment("Pursuing a doctoral degree in Machine Learning.")
+    assert requires_doctoral_enrolment("Enrolment in a full-time PhD program is required.")
+    assert not requires_doctoral_enrolment(
+        "Currently enrolled in a Bachelor's, Master's, or PhD program in Computer Science."
+    )
+    assert not requires_doctoral_enrolment("Work alongside fellow doctoral candidates on research projects.")
+    assert not requires_doctoral_enrolment("PhD preferred; strong Python skills required.")

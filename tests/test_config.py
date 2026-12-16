@@ -1,9 +1,10 @@
+import logging
 from pathlib import Path
 
 import pytest
 
 from adapters.coop_selectors import CoopSelectors, load_selectors
-from core.config import load_coop_settings, load_cv_settings
+from core.config import load_coop_settings, load_cv_settings, load_profile
 from core.errors import ConfigError
 
 ENV_VARS = (
@@ -172,3 +173,28 @@ def test_multi_term_and_skip_keywords_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("COOP_SKIP_KEYWORDS", "[bad")
     with pytest.raises(ConfigError, match="COOP_SKIP_KEYWORDS"):
         load_coop_settings(env)
+
+
+def test_load_profile_education_level_validation_and_default(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    missing = tmp_path / "profile_missing.json"
+    missing.write_text('{"first_name": "Jane"}', encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        profile = load_profile(missing)
+    assert profile["education_level"] == "undergraduate"
+    assert "education_level" in caplog.text
+
+    for raw, expected in (
+        ("undergraduate", "undergraduate"),
+        ("Masters", "masters"),
+        ("PHD", "phd"),
+    ):
+        path = tmp_path / f"profile_{expected}.json"
+        path.write_text(f'{{"first_name": "Jane", "education_level": "{raw}"}}', encoding="utf-8")
+        assert load_profile(path)["education_level"] == expected
+
+    bad = tmp_path / "profile_bad.json"
+    bad.write_text('{"first_name": "Jane", "education_level": "postdoc"}', encoding="utf-8")
+    with pytest.raises(ConfigError, match="education_level"):
+        load_profile(bad)

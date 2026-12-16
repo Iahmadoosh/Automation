@@ -10,6 +10,7 @@
   "student_number": "300000000",
   "program": "BSc Computer Science (CSI), co-op",
   "year": "2nd year",
+  "education_level": "undergraduate",
   "coursework": ["CSI 2110 Data Structures and Algorithms", "CSI 2132 Databases I", "CSI 2101 Discrete Structures"],
   "skills": ["Python", "Java", "SQL", "Git", "Playwright"],
   "projects": [

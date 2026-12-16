@@ -613,3 +613,54 @@ def test_winter_2027_titles_skipped_before_fit_scoring(portal):
         "Software Developer Intern (Winter 2028)",
         "Software Developer Intern (Summer 2027)",
     ]
+
+
+def test_doctoral_eligibility_skips_undergrad_and_allows_phd(portal, tmp_path):
+    from engine.cv import CvMaker, parse_master
+    from engine.fit import FitResult
+
+    class SpyFitChecker:
+        min_fit = 60
+
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def evaluate(self, posting):
+            self.seen.append(posting.title)
+            return FitResult(score=85, reasons=("match",), red_flags=(), source="llm")
+
+    doctoral_html = (
+        "<html><body><h1>Research Intern</h1>"
+        "<main><p>Required Qualifications: Currently enrolled in a Doctorate Degree program "
+        "in Computer Science or a related STEM field.</p>"
+        '<a href="/job/50/intro">Apply</a></main></body></html>'
+    )
+    bot, fake = portal
+    fake.cards_by_term = {
+        "w27": [{"id": 50, "title": "Research Intern", "org": "LabCo", "loc": "Ottawa, ON"}]
+    }
+    fake.posting_overrides = {50: (200, doctoral_html)}
+
+    master = parse_master({"name": "Jane", "projects": [{"name": "Bot", "bullets": ["Built a bot"]}]})
+    cv_dir = tmp_path / "cvs"
+    bot.cv_maker = CvMaker(master, None, cv_dir, lambda html, p: p.write_bytes(b"%PDF") and 1)
+    spy_fit = SpyFitChecker()
+    bot.fit_checker = spy_fit
+    bot.profile = {"first_name": "Jane", "education_level": "undergraduate"}
+
+    undergrad_results = bot.run(dry_run=True, max_applications=10, expand="no")
+    assert len(undergrad_results) == 1
+    assert undergrad_results[0].status is ApplicationStatus.SKIPPED_ELIGIBILITY
+    assert undergrad_results[0].reason == "requires doctoral enrolment"
+    assert undergrad_results[0].fit_score is None
+    assert undergrad_results[0].cv_path == ""
+    assert spy_fit.seen == []
+    assert not cv_dir.exists()
+
+    bot.profile = {"first_name": "Jane", "education_level": "phd"}
+    phd_results = bot.run(dry_run=True, max_applications=10, expand="no")
+    assert len(phd_results) == 1
+    assert phd_results[0].status is ApplicationStatus.DRY_RUN
+    assert phd_results[0].fit_score == 85
+    assert phd_results[0].cv_path.endswith("cv.pdf")
+    assert spy_fit.seen == ["Research Intern"]

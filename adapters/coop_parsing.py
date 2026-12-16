@@ -86,11 +86,27 @@ _UNAVAILABLE_EXPLICIT = re.compile(
 _UNAVAILABLE_SHORT = re.compile(r"\bnot available\b", re.IGNORECASE)
 _WINTER_2027_TITLE = re.compile(r"\bwinter\s+2027\b", re.IGNORECASE)
 WINTER_2027_REASON = "Winter 2027 posting: outside the Summer 2027, Fall 2027 and Winter 2028 terms"
+_DOCTORAL_ENROLMENT = re.compile(
+    r"\b(?:"
+    r"(?:currently\s+)?(?:enrol{1,2}(?:ed|ment)|pursuing|studying)\s+"
+    r"(?:in\s+)?(?:(?:a|an)\s+)?"
+    r"(?:(?:full-?time|accredited)\s+)?"
+    r"(?:ph\.?\s*d\.?|doctorate|doctoral)(?:\s+degree)?(?:\s+program)?"
+    r"|must\s+be\s+(?:a\s+)?(?:current\s+)?(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)"
+    r")\b",
+    re.IGNORECASE,
+)
+DOCTORAL_ELIGIBILITY_REASON = "requires doctoral enrolment"
 
 
 def is_winter_2027_title(title: str) -> bool:
     """True when a posting title (or English half of a bilingual title) targets Winter 2027."""
     return bool(_WINTER_2027_TITLE.search(title or ""))
+
+
+def requires_doctoral_enrolment(text: str) -> bool:
+    """True when posting text requires current enrolment in a doctorate or PhD program."""
+    return bool(_DOCTORAL_ENROLMENT.search(text or ""))
 
 
 def unreadable_posting_reason(http_status: int | None, title: str, text: str) -> str | None:
