@@ -21,6 +21,7 @@ ENV_VARS = (
     "CV_PROVIDER",
     "CV_STYLE",
     "GEMINI_API_KEY",
+    "GEMINI_MODEL",
     "LLM_MODEL",
     "LLM_WRITING_MODEL",
     "COOP_MIN_FIT",
@@ -99,6 +100,7 @@ def test_unknown_selector_key_rejected(tmp_path):
 def test_cv_settings_defaults_and_validation(tmp_path):
     settings = load_cv_settings(write_env(tmp_path, "LLM_MODEL=qwen3-8b\n"))
     assert settings.provider == "local" and settings.writing_model == "qwen3-8b"
+    assert settings.gemini_model == "gemini-3.5-flash-lite"
     assert settings.master_path.name == "master_resume.yaml"
     with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
         load_cv_settings(write_env(tmp_path, "CV_PROVIDER=gemini\n"))

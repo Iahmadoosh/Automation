@@ -287,7 +287,7 @@ def load_cv_settings(env_file: Path | None = None) -> CvSettings:
         llm_endpoint=_env_str("LLM_ENDPOINT", "http://localhost:1234/api/v1/chat"),
         writing_model=_env_str("LLM_WRITING_MODEL") or _env_str("LLM_MODEL", "qwen2.5-coder-7b-instruct"),
         gemini_api_key=api_key,
-        gemini_model=_env_str("GEMINI_MODEL", "gemini-2.5-flash"),
+        gemini_model=_env_str("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         max_projects=int(_env_number("CV_MAX_PROJECTS", 3, int)),
         style=style,
     )
