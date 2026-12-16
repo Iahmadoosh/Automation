@@ -129,3 +129,39 @@ def test_local_reply_that_is_only_reasoning_is_empty():
 def test_gemini_reply_that_is_only_thought_is_empty():
     post = Post(ok({"text": "thinking...", "thought": True}))
     assert GeminiLLM(KEY, "m", post=post).query("s", "u") == ""
+
+
+class SequencePost:
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = 0
+
+    def __call__(self, url, headers, json, timeout):
+        self.calls += 1
+        return self._responses.pop(0)
+
+
+def test_gemini_retries_503_and_429_and_not_404(capsys):
+    waits: list[float] = []
+    flaky = SequencePost([Resp(503, {}), Resp(503, {}), ok({"text": '{"ok": true}'})])
+    reply = GeminiLLM(KEY, "m", post=flaky, sleep=waits.append).query("s", "u")
+    out = capsys.readouterr().out
+    assert reply == '{"ok": true}'
+    assert flaky.calls == 3 and waits == [5, 15]
+    assert "[Gemini] HTTP 503, retrying in 5s (attempt 2 of 3)" in out
+    assert "[Gemini] HTTP 503, retrying in 15s (attempt 3 of 3)" in out
+
+    waits.clear()
+    always_503 = SequencePost([Resp(503, {"error": {"message": "overloaded"}})] * 3)
+    assert GeminiLLM(KEY, "m", post=always_503, sleep=waits.append).query("s", "u") == ""
+    assert always_503.calls == 3 and waits == [5, 15]
+
+    waits.clear()
+    rate_limited = SequencePost([Resp(429, {}), ok({"text": "ok"})])
+    assert GeminiLLM(KEY, "m", post=rate_limited, sleep=waits.append).query("s", "u") == "ok"
+    assert rate_limited.calls == 2 and waits == [5]
+
+    waits.clear()
+    missing = SequencePost([Resp(404, {"error": {"message": "not found"}})])
+    assert GeminiLLM(KEY, "m", post=missing, sleep=waits.append).query("s", "u") == ""
+    assert missing.calls == 1 and waits == []
