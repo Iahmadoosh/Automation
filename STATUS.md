@@ -21,12 +21,12 @@ Integration branch: `integration/v1` (never push to or merge into `main`)
 ### Milestone 2: Workday (`feat/workday-prefill`)
 | Task | Scope | Status | Branch / Commit | Verification |
 | --- | --- | --- | --- | --- |
-| M2 | Bring `feat/workday-prefill` (`21ece18`) up to date with `integration/v1`, resolve conflicts keeping both sides, review fully, merge | In progress | worktree off `integration/v1` | — |
+| M2 | Bring `feat/workday-prefill` (`21ece18`) up to date with `integration/v1`, resolve all 8 conflict files keeping both sides, harden Workday approval gate (atomic Next click, newline sanitization, post-form Apply guard) & legal/EEO detection, full review, merge | **Merged & Verified** | `t3/milestone-2-workday-integration` -> `d6ae8d6` | `pytest -rs`: 525 passed, 1 skipped (`test_live_workday_tenant_dom_selectors`, pre-existing live placeholder; all browser tests ran), exit 0; `ruff check .`: exit 0; `ruff format --check .`: exit 0 |
 
 ### Milestone 3: Offline End-to-End Tests
 | Task | Scope | Status | Branch / Commit | Verification |
 | --- | --- | --- | --- | --- |
-| M3 | Local fake pages full E2E suite (nested buttons, new tab, multi-step, sign-in wall, closed, missing required, approval refused/timeout, submit unconfirmed; prove no unapproved submit) | Pending | — | — |
+| M3 | Local fake pages full E2E suite (nested buttons, new tab, multi-step, sign-in wall, closed, missing required, approval refused/timeout, submit unconfirmed; prove no unapproved submit; fix pre-existing 302 network leak) | In progress | worktree off `d6ae8d6` | — |
 
 ### Milestone 4: Documentation
 | Task | Scope | Status | Branch / Commit | Verification |
@@ -40,9 +40,14 @@ Integration branch: `integration/v1` (never push to or merge into `main`)
 
 - **Squash-merging subagent branches**: Squash-merge approved branches onto `integration/v1` with clean commit messages free of AI model names or `Co-Authored-By` trailers (enforces HARD RULE).
 - **M1-C heading ranking tie-breaker**: Accepted the minor trade-off noted in M1-C final review (two equal-rank headings where an early bare `Requirements` is followed by a long late bare heading) to keep `_truncate_description` simple and deterministic.
+- **M2 pre-existing live-tenant skip**: Kept `tests/test_workday.py::test_live_workday_tenant_dom_selectors` (`@pytest.mark.skip`) from `feat/workday-prefill` (`21ece18`) rather than deleting a test; all offline browser tests run with 0 skips.
+- **M2 pre-existing IndEX legal radio behavior (B5)**: Left IndEX `_answer_radio` behavior unchanged in M2 because it predates Workday and is asserted by pre-existing `tests/test_coop_flow.py:215`; external/Workday forms enforce strict `profile.json`-only legal/EEO answers, and IndEX alignment is logged below for owner review.
 
 ## Open Problems
-- Existing test `tests/test_coop_flow.py::test_sign_in_redirect_after_submit_is_unconfirmed_and_not_recorded` uses a 302 redirect to `login.microsoftonline.com` which Playwright does not intercept via `context.route`, causing a real network attempt; plan to replace with a local intercepted redirect in Milestone 3 (or earlier if it flakes).
+- Existing test `tests/test_coop_flow.py::test_sign_in_redirect_after_submit_is_unconfirmed_and_not_recorded` uses a 302 redirect to `login.microsoftonline.com` which Playwright does not intercept via `context.route`, causing a real network attempt; being fixed offline in M3.
 - Malformed bracketed URLs (`http://[company-site]/apply`) are guarded in `adapters/uottawa_coop.py::_is_direct_sso_href`, but `urlsplit` is still unguarded in `adapters/apply_fallback.py::_is_navigation_link` (for LLM-picked `<a>` controls) and `adapters/coop_parsing.py::canonical_href` (for malformed board card links); logged for follow-up hardening.
 - M1-B1 non-blocking note: fragment prefix lookahead (`search`, `list`, `result`, etc.) in `_JOB_FRAGMENT` could treat a fragment-routed slug like `#/job/search-engineer` as closed.
 - M1-A non-blocking note: `requirements.txt` pins `playwright>=1.45`, while `Locator.filter(visible=True)` requires Playwright >= 1.51 (installed: 1.62.0); logged for user approval before changing dependency pins.
+- Pre-existing IndEX radio handling (M2 review B5): on IndEX forms (not Workday/external), `adapters/uottawa_coop.py::_answer_radio` still allows the LLM to answer `"Are you legally eligible to work in Canada?"` when `work_authorized` is unset in `profile.json` (asserted by pre-existing `tests/test_coop_flow.py`); confirm whether to enforce `profile.json`-only on IndEX too.
+- M2 non-blocking legal/EEO edge cases in `adapters/coop_parsing.py`: `eligible to work overtime/weekends` can match `work_authorized`; `able to work in the U.S.?` misses trailing `.?`; positive-form end-date phrasings (`ends before 2028`, `only until 2027`) and `unauthorized`/`ineligible` can still be tightened; always review legal answers before approving Submit.
+- M2 non-blocking Workday notes: live Workday tenant widget DOM selectors remain unverified (including custom `button[aria-haspopup="listbox"]` dropdowns); `--unattended --approve phone` headless sign-in prompt asks to sign in in the browser window.
