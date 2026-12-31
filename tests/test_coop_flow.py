@@ -17,7 +17,7 @@ import coop
 from adapters.coop_approval import TelegramApprover, auto_approve
 from adapters.coop_parsing import Posting
 from adapters.coop_selectors import CoopSelectors, load_selectors
-from adapters.uottawa_coop import ApplicationResult, ApplicationStatus, UOttawaCoopApplier
+from adapters.uottawa_coop import ApplicationResult, ApplicationStatus, Approval, UOttawaCoopApplier
 from core.config import CoopSettings
 from core.errors import IndexLoginError, SessionExpiredError
 from core.notify import TelegramNotifier
@@ -1375,3 +1375,97 @@ def test_hidden_nested_submit_with_validation_error_after_submit_is_error_and_no
     assert result.status is ApplicationStatus.ERROR
     assert "form still open" in result.reason
     assert bot._load_applied() == set()
+
+
+def test_relative_href_on_board_opens_and_real_404_includes_full_url(portal):
+    bot, fake = portal
+    relative_card = (
+        '<div class="job-card"><a href="details/42?src=board">Relative Role</a>'
+        "<div>Organization: RelCo</div><div>Location: Ottawa, ON</div><div>Mobility: Hybrid</div></div>"
+        '<div class="job-card"><a href="/job/404">Missing Role</a>'
+        "<div>Organization: GoneCo</div><div>Location: Ottawa, ON</div><div>Mobility: Hybrid</div></div>"
+    )
+    referers: list[str] = []
+
+    def handle_custom(route):
+        req = route.request
+        url = urlparse(req.url)
+        if url.path == "/board" and url.query:
+            return route.fulfill(
+                body=board(True, cards_html=relative_card).replace(
+                    "<html>", '<html><head><base href="https://index.test/portal/"></head>'
+                ),
+                content_type="text/html",
+            )
+        if url.path == "/portal/details/42" and url.query == "src=board":
+            referers.append(req.headers.get("referer", ""))
+            return route.fulfill(body=posting(42, with_apply=False), content_type="text/html")
+        if url.path == "/job/404":
+            return route.fulfill(
+                status=404,
+                body="<html><title>404</title><body>Not found</body></html>",
+                content_type="text/html",
+            )
+        return fake.handle(route)
+
+    bot.context.unroute_all()
+    bot.context.route(re.compile(r"^https://(exp|index)\.test/.*"), handle_custom)
+
+    results = {r.title: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    assert results["Relative Role"].status is ApplicationStatus.NO_APPLY_BUTTON
+    assert results["Relative Role"].job_id == "J-42"
+    assert referers and referers[0].startswith("https://index.test/board")
+
+    missing = results["Missing Role"]
+    assert missing.status is ApplicationStatus.ERROR
+    assert "HTTP 404" in missing.reason
+    assert "https://index.test/job/404" in missing.reason
+    assert missing.screenshot.endswith(".png")
+
+
+def test_employer_form_needs_explicit_approval_and_never_guesses_legal_answers(portal):
+    bot, fake = portal
+    _serve(
+        bot,
+        {
+            "https://employer.test/form": FORM,
+            "https://employer.test/submitted": "<html><body>Application submitted</body></html>",
+        },
+    )
+    _single_card(fake, {"id": 140, "title": "Employer Form Intern", "href": "https://employer.test/form"})
+    question = "Are you legally eligible to work in Canada?"
+
+    def score_then_auto(result: ApplicationResult) -> Approval:
+        result.fit_score = 90
+        return auto_approve(result)
+
+    bot.approver = score_then_auto
+    refused = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert refused.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert "explicit Approve" in refused.reason
+    assert question not in refused.answers and question in [m.label for m in refused.manual]
+
+    bot.approver = None
+    bot.profile = {"first_name": "Jane", "work_authorized": True}
+    approved = bot.run(dry_run=False, max_applications=1, expand="no", auto_confirm=True)[0]
+    assert approved.status is ApplicationStatus.SUBMITTED, approved.reason
+    assert approved.answers[question] == "Yes" and len(bot.prompts) == 1
+
+
+def test_employer_form_whose_next_page_is_workday_switches_to_the_workday_flow(portal):
+    bot, fake = portal
+    workday = "https://acme.wd3.myworkdayjobs.com/step"
+    _serve(bot, {"https://employer.test/form": INDEX_FORM_TO_SSO.replace("/job/96/expired", workday)})
+    bot.context.route(
+        f"{workday}*",
+        lambda r: r.fulfill(
+            body="<html><body><h1>Review</h1><button><span>Submit</span></button></body></html>",
+            content_type="text/html",
+        ),
+    )
+    _single_card(fake, {"id": 141, "title": "Handoff Intern", "href": "https://employer.test/form"})
+
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.DRY_RUN, result.reason
+    assert result.external_url == workday

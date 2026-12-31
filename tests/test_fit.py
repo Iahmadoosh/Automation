@@ -370,3 +370,43 @@ def test_systems_titles_reach_llm(title):
     llm = FakeLLM('{"score": 82, "cs_related": true}')
     res = FitChecker(llm, RESUME, PROFILE).evaluate(_posting(title=title))
     assert (res.source, res.score, llm.calls) == ("llm", 82, 1)
+
+
+def test_frontend_web_and_fullstack_titles_reach_scoring():
+    for title in (
+        "Front-End Web Development Intern",
+        "Full-Stack Developer Co-op (Marketing Tools)",
+        "Back-End Web Engineer Intern",
+    ):
+        llm = FakeLLM('{"score": 78, "cs_related": true, "reasons": ["Web dev"], "red_flags": []}')
+        checker = FitChecker(llm, RESUME, PROFILE, min_fit=60)
+        res = checker.evaluate(_posting(title=title, description="Build React and Python web apps."))
+        assert res.source == "llm"
+        assert res.score == 78
+        assert res.blocked_by == ""
+        assert llm.calls == 1
+
+    # Even if a small local model mistakenly returns cs_related=false for a front-end title,
+    # it falls back to keyword scoring instead of skipping as "not computer-science related".
+    bad_llm = FakeLLM('{"score": 0, "cs_related": false, "reasons": [], "red_flags": ["not CS"]}')
+    checker = FitChecker(bad_llm, RESUME, PROFILE, min_fit=60)
+    fallback = checker.evaluate(
+        _posting(title="Front-End Web Development Intern", description="Build Python and SQL dashboards.")
+    )
+    assert fallback.source == "keywords"
+    assert fallback.blocked_by == ""
+    assert fallback.score >= 60
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Analog Circuit Design Intern (AI Accelerators)",
+        "PCB Design Co-op, ML Hardware",
+        "Mechanical AI Intern",
+    ],
+)
+def test_hardware_titles_mentioning_ai_stay_non_cs(title):
+    llm = FakeLLM('{"score": 0, "cs_related": false, "reasons": [], "red_flags": []}')
+    res = FitChecker(llm, RESUME, PROFILE).evaluate(_posting(title=title))
+    assert (res.score, res.blocked_by) == (0, "not computer-science related")

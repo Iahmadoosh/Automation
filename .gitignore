@@ -8,6 +8,7 @@ ENV/
 .env
 data/auth.json
 data/coop_auth.json
+data/browser_profiles/
 .linkedin_profile/
 
 # Run artifacts (screenshots/HTML contain personal data)

@@ -49,6 +49,7 @@ from adapters.coop_parsing import (
 )
 from adapters.coop_selectors import CoopSelectors
 from adapters.uottawa_index import IndexNavigator
+from adapters.workday import WorkdayApplier, is_external_host, is_workday_url
 from core.config import DEFAULT_EDUCATION_LEVEL, CoopSettings
 from core.errors import IndexLoginError, LayoutChangedError, SessionExpiredError
 from core.throttle import RateLimiter, Throttle
@@ -146,8 +147,11 @@ ENUMERATE_FIELDS_JS = r"""
       if (head) label = head.innerText;
     }
     if (!label) label = el.getAttribute('placeholder') || '';
-    if (type === 'file') label = clean(`${sectionHeading(el)} ${label}`);
     label = clean(label);
+    if (type === 'file') {
+      const heading = sectionHeading(el);  // may be the input's own label
+      if (!label.includes(heading)) label = clean(`${heading} ${label}`);
+    }
     el.setAttribute('data-coop-idx', String(idx));
     out.push({
       idx, tag: el.tagName.toLowerCase(), type, name: el.name || '', label,
@@ -170,6 +174,8 @@ class ApplicationStatus(StrEnum):
     DRY_RUN = "dry_run_complete"
     SUBMITTED = "submitted"
     DECLINED = "declined_at_confirmation"
+    SKIPPED_BY_USER = "skipped_by_user"
+    SKIPPED_TIMEOUT = "skipped_timeout"
     ALREADY_APPLIED = "already_applied"
     NO_APPLY_BUTTON = "no_application_form"
     POSTING_CLOSED = "posting_closed"
@@ -227,6 +233,8 @@ class ApplicationResult:
     min_fit: int | None = None
     approval: Approval | None = None
     term: str = ""
+    entered_values: dict[str, str] = field(default_factory=dict)
+    external_url: str = ""
 
     @classmethod
     def for_card(cls, group: str, card: JobCard, status: ApplicationStatus, **kwargs) -> "ApplicationResult":
@@ -308,6 +316,20 @@ class UOttawaCoopApplier:
         self.navigator = IndexNavigator(
             context, settings, selectors, self.throttle, interactive, self.capture_failure
         )
+        self.workday = WorkdayApplier(
+            context=context,
+            settings=settings,
+            selectors=selectors,
+            profile=profile,
+            answerer=answerer,
+            documents_for=self._documents_for,
+            throttle=self.throttle,
+            confirm=self.confirm,
+            capture_failure=self.capture_failure,
+            screenshot_fn=self._screenshot,
+            enumerate_fields=self._fields,
+            approver=approver,
+        )
         self._board: Page | None = None
         self._board_url = ""
         self._current_term = ""
@@ -329,8 +351,8 @@ class UOttawaCoopApplier:
     # ------------------------------------------------------------------ session + board
 
     def _is_employer_url(self, url: str) -> bool:
-        index_sites = {_site(self.settings.base_url), _site(self._board_url), ""}
-        return _site(url) not in index_sites and not self.navigator.is_sso_url(url)
+        index_sites = (_site(self.settings.base_url), _site(self._board_url))
+        return is_external_host(url, index_sites, self.navigator.selectors.login_hosts)
 
     def _is_direct_sso_href(self, base_url: str, raw_href: str) -> bool:
         try:
@@ -413,8 +435,8 @@ class UOttawaCoopApplier:
         with self._employer_hops() as hops:
             if canonical_href(current.href):
                 work = self.context.new_page()
-                self._last_requested_url = urljoin(board.url, current.href)
-                self._last_http_status = goto_with_backoff(work, self._last_requested_url)
+                self._last_requested_url = current.resolved_href or urljoin(board.url, current.href.strip())
+                self._last_http_status = goto_with_backoff(work, self._last_requested_url, referer=board.url)
                 settle(work)
             else:
                 card_link = board.locator(f'[data-coop-card="{current.idx}"]')
@@ -449,7 +471,7 @@ class UOttawaCoopApplier:
         """Click through intermediary pages (Apply / Continue to Application / redirect notice)."""
         clicked_any = False
         for _ in range(MAX_ADVANCE_HOPS):
-            if self._has_form(page):
+            if is_workday_url(page.url) or self._has_form(page):
                 return "form", page, ""
             button = first_visible(
                 [page.locator(self.selectors.apply_button).filter(visible=True)], timeout_ms=4000
@@ -467,6 +489,8 @@ class UOttawaCoopApplier:
             clicked_any = True
             if not hops and not direct_sso:
                 self.navigator.check_session(page)
+            if is_workday_url(page.url):  # its own flow waits for the manual sign-in
+                return "form", page, ""
             if self._on_signin_page(page):
                 return "needs_you", page, SIGNIN_REASON
             self.throttle.pause()
@@ -487,6 +511,8 @@ class UOttawaCoopApplier:
         )
 
     def _inspect_post_click(self, before_url: str, page: Page) -> tuple[str, str]:
+        if is_workday_url(page.url):
+            return "form", ""
         try:
             has_form = self._has_form(page)
             body_text = page.inner_text("body")
@@ -634,6 +660,9 @@ class UOttawaCoopApplier:
     def _fill_current_step(
         self, page: Page, job: JobContext, result: ApplicationResult, handled: set
     ) -> None:
+        if self._is_employer_url(page.url):  # legal/EEO answers come only from profile.json there
+            self.workday.fill_step(page, job, result, handled)
+            return
         # Re-enumerate after each pass: selects/uploads can reveal dependent fields.
         docs = self._documents_for(result)
         for _ in range(MAX_FILL_PASSES):
@@ -694,6 +723,9 @@ class UOttawaCoopApplier:
             result.status = ApplicationStatus.ALREADY_APPLIED
             return result
         self._dialogs.clear()
+        # These hooks can be reassigned after construction.
+        self.workday.approver, self.workday.confirm = self.approver, self.confirm
+        self.workday.answerer, self.workday.profile = self.answerer, self.profile
         outcome, form_page, detail = self._advance_to_form(page)
         if outcome == "no_application_form":
             outcome, form_page, detail, elements = self._fallback_apply(form_page)
@@ -708,6 +740,8 @@ class UOttawaCoopApplier:
                 return result
         if outcome == "needs_you":
             return self._needs_you(form_page, posting, result, detail)
+        if is_workday_url(form_page.url):
+            return self.workday.apply(form_page, posting, result, dry_run=dry_run)
 
         job = JobContext(posting.title, posting.company, posting.description)
         handled: set = set()
@@ -728,9 +762,14 @@ class UOttawaCoopApplier:
                 return self._needs_you(
                     form_page, posting, result, "employer sign-in required to continue the application"
                 )
+            if is_workday_url(form_page.url):
+                return self.workday.apply(form_page, posting, result, dry_run=dry_run)
             self.throttle.pause()
         else:
             raise LayoutChangedError(f"Application form exceeded {MAX_FORM_STEPS} steps.")
+        external = self._is_employer_url(form_page.url)
+        if external:
+            result.external_url = form_page.url
         if self._dialogs:
             result.dialogs = list(self._dialogs)
             result.reason = f"portal dialog(s) dismissed: {'; '.join(self._dialogs)}"
@@ -741,7 +780,11 @@ class UOttawaCoopApplier:
             return result
 
         result.screenshot = self._screenshot(form_page, posting, "pre-submit")
-        result.approval = self._confirm_submit(result, auto_confirm)
+        result.approval = (
+            self.workday.request_approval(result)  # never --yes or the auto policy
+            if external
+            else self._confirm_submit(result, auto_confirm)
+        )
         if not result.approval.approved:
             review = result.approval.needs_review
             result.status = ApplicationStatus.SKIPPED_NEEDS_REVIEW if review else ApplicationStatus.DECLINED
@@ -901,7 +944,7 @@ class UOttawaCoopApplier:
             unreadable = unreadable_posting_reason(self._last_http_status, work.title(), body_text)
             if unreadable:
                 result.status = ApplicationStatus.ERROR
-                result.reason = f"couldn't open posting: {unreadable}"
+                result.reason = f"couldn't open posting: {unreadable} ({work.url})"
                 result.screenshot = self.capture_failure(work, card.title)
                 return result
             posting = self.read_posting(work, card)
@@ -941,11 +984,12 @@ class UOttawaCoopApplier:
         except (PlaywrightError, LayoutChangedError) as exc:
             result.status = ApplicationStatus.ERROR
             first_line = str(exc).splitlines()[0]
-            result.reason = (
-                f"couldn't open posting: {first_line}"
-                if work is None and isinstance(exc, PlaywrightError)
-                else first_line
-            )
+            if work is None and isinstance(exc, PlaywrightError):
+                url = self._last_requested_url
+                url_note = f" ({url})" if url not in first_line else ""
+                result.reason = f"couldn't open posting: {first_line}{url_note}"
+            else:
+                result.reason = first_line
             result.screenshot = self.capture_failure(work or self._board, card.title)
         finally:
             if not interrupted:

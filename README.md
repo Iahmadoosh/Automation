@@ -48,6 +48,7 @@ adapters/
   uottawa_coop.py       UOttawaCoopApplier: Ottawa-first loop, intermediary pages, form filling,
                         submit gate, search-expansion prompt
   coop_approval.py      TelegramApprover (phone buttons) and strict auto-approve policy
+  workday.py            WorkdayApplier: external ATS prefill, per-site profiles, one-tap approval
   browser_utils.py      first_visible / click_and_follow (popup, tab or same page) / backoff goto
   coop_parsing.py       Pure rules: cards, location grouping, filter option matching, field plans
   coop_selectors.py     Optional selector overrides (tried before built-in fallbacks)
@@ -270,6 +271,8 @@ each listing, so it only expires (after 3 hours without progress) when a previou
   `APPROVAL_TIMEOUT_MIN` minutes (default `30`; timeout or Telegram errors skip safely).
 - `--approve auto` submits only when no field needs you, no portal dialog was dismissed, and the
   posting passed fit scoring; anything else becomes `skipped_needs_review`.
+- Applications on employer sites, Workday included, always need your explicit approval (phone or
+  terminal), even with `--approve auto` or `--yes`.
 
 **Exit codes (`coop.py`):** `0` success, `2` configuration error, `3` session expired or IndEX login
 failed, `4` portal layout changed, `5` notification error, `6` another run is already in progress
@@ -301,7 +304,7 @@ until then the summary reports 0 connections.
 ```powershell
 python -m pytest
 python -m ruff check .
-python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py engine/resume.py engine/screening.py engine/cv.py engine/cover_letter.py engine/llm.py engine/fit.py coop.py cv.py doctor.py tests
+python -m ruff format --check core adapters/browser_utils.py adapters/coop_*.py adapters/uottawa_*.py adapters/cv_pdf.py adapters/workday.py engine/resume.py engine/screening.py engine/cv.py engine/cover_letter.py engine/llm.py engine/fit.py coop.py cv.py doctor.py tests
 ```
 `tests/test_coop_flow.py` drives the real applier through a fake two-tier portal (dashboard -> IndEX
 popup -> login -> filters -> cards -> intermediary page -> form). It checks Ottawa-first ordering,

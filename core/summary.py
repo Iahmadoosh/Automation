@@ -127,6 +127,8 @@ _STATUS_LABELS = (
     ("submitted", "Applied (submitted)"),
     ("dry_run_complete", "Filled, not submitted (dry run)"),
     ("declined_at_confirmation", "You declined at confirmation"),
+    ("skipped_by_user", "Skipped by you"),
+    ("skipped_timeout", "Skipped (timed out)"),
     ("needs_you", "Needs your action"),
     ("skipped_needs_review", "Skipped, needs your review"),
     ("skipped_eligibility", "Skipped, ineligible"),

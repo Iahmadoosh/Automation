@@ -12,7 +12,7 @@ from pathlib import Path
 from core.errors import ConfigError
 
 
-def _text_starts(tag: str, words: str, end: str = "") -> str:
+def text_starts(tag: str, words: str, end: str = "") -> str:
     """CSS for a tag whose whole text starts with words, whether plain or nested in child elements.
 
     :text-matches only hits the innermost matching element, so nested text needs :has(). The :not()
@@ -41,18 +41,18 @@ class CoopSelectors:
     hide_applied_checkbox: str = ""
     # Posting -> application form
     apply_button: str = (
-        f"{_text_starts('button', _APPLY_WORDS)}, {_text_starts('a', _APPLY_WORDS)}, "
+        f"{text_starts('button', _APPLY_WORDS)}, {text_starts('a', _APPLY_WORDS)}, "
         'input[type="submit"][value^="Apply" i], input[type="button"][value^="Apply" i]'
     )
     # Empty = auto-detect: the <form> holding the most inputs on the page.
     application_form: str = ""
     next_step_button: str = (
-        _text_starts("button", "next|continue", end=r"\\s*$")
+        text_starts("button", "next|continue", end=r"\\s*$")
         + ', input[type="submit"][value^="Next" i], input[type="submit"][value^="Continue" i]'
         ', input[type="button"][value^="Next" i], input[type="button"][value^="Continue" i]'
     )
     submit_button: str = (
-        _text_starts("button", "submit|soumettre")
+        text_starts("button", "submit|soumettre")
         + ', input[type="submit"][value^="Submit" i], input[type="button"][value^="Submit" i]'
     )
     already_applied_regex: str = r"already applied|application (was )?submitted|vous avez déjà postulé"
