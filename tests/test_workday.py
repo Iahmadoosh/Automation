@@ -94,29 +94,57 @@ def test_legal_and_eeo_questions_never_guessed():
         "Are you legally authorized to work in America?",
         "Are you legally authorized to work in Ireland?",
         "Will you now or in the future require sponsorship to work in the United States?",
+        "Êtes-vous autorisé à travailler aux États-Unis?",
     ):
         assert profile_attestation_value(foreign_q, full_profile) is None, foreign_q
 
-    # Work-permit and temporary-authorization questions are legal, never answered from work_authorized.
+    # Work-permit, need/require, temporary, expiry, restriction, and negative work-auth questions
+    # must be recognized as legal but never answered from work_authorized.
     for permit_q in (
         "Do you require a work permit to work in Canada?",
         "Do you have a valid work permit?",
         "Are you currently on a work permit?",
         "Do you require work authorization?",
+        "Do you need work authorization?",
+        "Will you now or in the future need work authorization to work in Canada?",
+        "Do you require authorization to work in Canada?",
+        "Will you need authorization to work in Canada?",
+        "Is your authorization to work in Canada temporary?",
+        "Is your work authorization in Canada temporary?",
+        "Does your authorization to work in Canada expire?",
+        "Are there any restrictions on your work authorization?",
+        "Are there any restrictions on your eligibility to work in Canada?",
+        "Are you not authorized to work in Canada?",
         "Is your work authorization temporary?",
         "Do you hold a study permit?",
         "What is your visa status?",
+        "Avez-vous besoin d'un permis de travail?",
+        "Do you require employment authorization?",
     ):
         assert is_legal_or_eeo_question(permit_q), permit_q
         assert profile_attestation_value(permit_q, full_profile) is None, permit_q
 
+    # Ordinary schedule/skill questions must NOT be mistaken for legal work-authorization questions.
+    for non_legal in (
+        "Are you able to work on weekends?",
+        "Are you able to work overtime?",
+        "Are you able to work on-site in Ottawa 5 days a week?",
+        "Are you able to work with Kubernetes?",
+        "Are you permitted to work more than 24 hours per week?",
+    ):
+        assert not is_legal_or_eeo_question(non_legal), non_legal
+
     # All common legal and self-ID phrasings must be recognized so they are never sent to the LLM.
     for phrasing in (
         "Are you authorized to work in Canada?",
+        "Are you authorised to work in Canada?",
         "Are you eligible to work in Canada?",
         "Are you legally entitled to work in Canada?",
         "Do you have the legal right to work in Canada?",
+        "Do you have the right to work in Canada?",
         "Are you legally able to work in Canada?",
+        "Êtes-vous autorisée à travailler au Canada?",
+        "Aurez-vous besoin d'un parrainage?",
         "Are you Hispanic or Latino?",
         "What is your sex?",
         "What is your ethnic origin?",
@@ -731,6 +759,20 @@ def test_workday_multiline_model_answer_in_text_input_never_submits(tmp_path):
         res = bot.run(dry_run=True, max_applications=5, expand="no")[0]
         assert res.status is ApplicationStatus.DRY_RUN, res.reason
         assert wd.submitted == []
+
+
+def test_workday_final_apply_button_after_form_steps_never_submits(tmp_path):
+    """After form steps start, a final button labelled Apply must never be clicked as a landing button."""
+    for dry in (True, False):
+        wd = WorkdayPortal()
+        wd.review = (
+            f'<html><title>Review</title><body><form method="post" action="{WD_BASE}/submitted">'
+            '<button type="submit">Apply</button></form></body></html>'
+        )
+        with _make_bot(tmp_path / str(dry), wd, PROFILE, FakeTelegram(answer="skip")) as bot:
+            res = bot.run(dry_run=dry, max_applications=5, expand="no")[0]
+            assert wd.submitted == [], f"dry={dry} submitted on final Apply button: {res.status} {res.reason}"
+            assert res.status is ApplicationStatus.ERROR
 
 
 def test_workday_corrupt_saved_profile_does_not_abort_run(tmp_path):

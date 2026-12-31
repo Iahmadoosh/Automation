@@ -310,8 +310,7 @@ class WorkdayApplier:
         locator.fill(value)
         if locator.input_value() != value:
             locator.fill("")
-            safe = re.sub(r"[\r\n]+", " ", value) if tag != "textarea" else value
-            locator.press_sequentially(safe, delay=15)
+            locator.press_sequentially(value, delay=15)
         return locator.input_value() == value
 
     def _fill_legal_or_eeo_field(
@@ -550,8 +549,6 @@ class WorkdayApplier:
     def _click_next_atomically(self, page: Page, button: Locator, timeout_ms: int = 2000) -> bool:
         """Atomically verify label + enabled state in JS and click Next so a relabel to Submit cannot race."""
         self._wait_if_next_disabled(page)
-        if self._visible(page, self.wd.submit_button, 100) is not None:
-            return False
         before_url = page.url
         before_body = page.inner_text("body")[:2000]
         outcome = ""
@@ -596,6 +593,7 @@ class WorkdayApplier:
 
         job = JobContext(posting.title, posting.company, posting.description)
         signed_in_once = False
+        form_started = False
 
         for _ in range(MAX_WORKDAY_STEPS):
             title = page.title()
@@ -675,9 +673,12 @@ class WorkdayApplier:
             manual_btn = self._visible(page, self.wd.apply_manually, 400)
             if manual_btn is not None:
                 self._click_and_settle(page, manual_btn)
+                form_started = True
                 continue
 
             fields_seen = self.fill_step(page, job, result, set())
+            if fields_seen > 0:
+                form_started = True
             required_missing = [m for m in result.manual if m.required]
             if required_missing:
                 labels = ", ".join(m.label[:50] for m in required_missing[:4])
@@ -752,10 +753,11 @@ class WorkdayApplier:
                 return result
 
             if next_btn is not None:
-                self._click_next_atomically(page, next_btn)
+                if self._click_next_atomically(page, next_btn):
+                    form_started = True
                 continue
 
-            if fields_seen == 0:
+            if not form_started and fields_seen == 0:
                 apply_btn = self._visible(page, self.wd.apply_button)
                 if apply_btn is not None:
                     self._click_and_settle(page, apply_btn)

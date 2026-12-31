@@ -599,8 +599,7 @@ class UOttawaCoopApplier:
         locator.fill(value)
         if locator.input_value() != value:
             locator.fill("")
-            safe = re.sub(r"[\r\n]+", " ", value) if tag != "textarea" else value
-            locator.press_sequentially(safe, delay=15)
+            locator.press_sequentially(value, delay=15)
         return locator.input_value() == value
 
     def _execute(self, page: Page, plan: FieldPlan, job: JobContext, result: ApplicationResult) -> None:

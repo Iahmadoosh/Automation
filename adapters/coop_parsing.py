@@ -362,18 +362,17 @@ def closed_posting_reason(requested_url: str, final_url: str, body_text: str) ->
 _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"\b(?:work\s+permit|study\s+permit|visa\s+status"
-            r"|require\s+work\s+authoriz\w*|temporary\s+work\s+authoriz\w*"
-            r"|work\s+authoriz\w*\s+(?:status|type|expir\w*|temporary))\b",
+            r"\b(?:work\s+permit|study\s+permit|permis\s+de\s+travail|visa\s+status)\b",
             re.IGNORECASE,
         ),
         "work_permit_status",
     ),
     (
         re.compile(
-            r"\b(?:(?:legally\s+)?(?:authoriz\w*|eligib\w*|entitled|permitted|able)\s+to\s+work"
-            r"|legal\s+right\s+to\s+work|work\s+authoriz\w*"
-            r"|autoris[ée]s?\s+[àa]\s+travailler|droit\s+(?:l[ée]gal\s+)?de\s+travailler"
+            r"\b(?:legally\s+(?:authori[sz]\w*|eligib\w*|entitled|permitted|able)\s+to\s+work"
+            r"|authori[sz]\w*\s+to\s+work|eligib\w*\s+to\s+work\s+in\b"
+            r"|(?:legal\s+)?right\s+to\s+work|(?:work|employment)\s+authori[sz]\w*"
+            r"|autoris[ée]e?s?\s+[àa]\s+travailler|droit\s+(?:l[ée]gal\s+)?de\s+travailler"
             r"|admissible\s+[àa]\s+travailler)\b",
             re.IGNORECASE,
         ),
@@ -381,7 +380,7 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:sponsorship|visa\s+sponsor\w*|immigration\s+sponsor\w*|require\s+(?:a\s+)?visa)\b",
+            r"\b(?:sponsorship|parrainage|visa\s+sponsor\w*|immigration\s+sponsor\w*|require\s+(?:a\s+)?visa)\b",
             re.IGNORECASE,
         ),
         "requires_sponsorship",
@@ -415,20 +414,26 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "self_identification",
     ),
 )
+_WORK_AUTH_DISQUALIFIER = re.compile(
+    r"(?:\b(?:need|needs|needing|require|requires|requiring|temporary|temporaire|expir\w*"
+    r"|restrict\w*|limit\w*|condition\w*|not|permit|permis|visa|status|statut|type)\b|n't\b)",
+    re.IGNORECASE,
+)
 _OTHER_COUNTRY_RE = re.compile(
     r"(?<!\w)(?:u\.s\.a?\.?|u\.k\.?)(?!\w)"
-    r"|\b(?:united\s+states|usa|america|united\s+kingdom|european\s+union|europe"
-    r"|ireland|england|scotland|wales|australia|germany|france|india|china|japan|mexico"
+    r"|\b(?:united\s+states|[ée]tats-unis|usa|america|united\s+kingdom|royaume-uni"
+    r"|european\s+union|europe|ireland|irlande|england|scotland|wales|australia|australie"
+    r"|germany|allemagne|france|india|inde|china|chine|japan|japon|mexico|mexique"
     r"|singapore|netherlands|switzerland|brazil|spain|italy|poland|sweden|israel|korea)\b",
     re.IGNORECASE,
 )
 _OTHER_COUNTRY_CODE_RE = re.compile(r"\b(?:US|UK|EU)\b")
 _NAMED_NON_CANADA_PLACE_RE = re.compile(
-    r"\b(?:in|for|within)\s+(?:the\s+)?"
-    r"(?!(?:Canada|Canadian|Ontario|Quebec|Qu[ée]bec|Ottawa|Toronto|Montreal|Montr[ée]al"
-    r"|Vancouver|Alberta|British\s+Columbia|Manitoba|Saskatchewan|Nova\s+Scotia"
+    r"\b(?:in|for|within|aux?|en)\s+(?:the\s+)?"
+    r"(?!(?:Canada|Canadian|Canadien\w*|Ontario|Quebec|Qu[ée]bec|Ottawa|Toronto|Montreal|Montr[ée]al"
+    r"|Vancouver|Alberta|British\s+Columbia|Colombie-Britannique|Manitoba|Saskatchewan|Nova\s+Scotia"
     r"|New\s+Brunswick|Newfoundland|Prince\s+Edward\s+Island)\b)"
-    r"[A-Z][A-Za-z.]{1,}"
+    r"[A-ZÉÈÊ][A-Za-zÀ-ÿ.-]{1,}"
 )
 
 
@@ -454,6 +459,8 @@ def profile_attestation_value(question: str, profile: Mapping) -> str | None:
         return None
     key = matched_keys[0]
     if key == "work_permit_status":
+        return None
+    if key == "work_authorized" and _WORK_AUTH_DISQUALIFIER.search(question.replace("\u2019", "'")):
         return None
     if key in ("work_authorized", "requires_sponsorship") and _mentions_non_canada_country(question):
         return None
