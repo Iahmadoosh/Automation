@@ -8,18 +8,21 @@ import argparse
 import json
 import re
 from dataclasses import replace
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 import coop
 from adapters.coop_approval import TelegramApprover, auto_approve
+from adapters.coop_parsing import Posting
 from adapters.coop_selectors import CoopSelectors, load_selectors
-from adapters.uottawa_coop import ApplicationStatus, UOttawaCoopApplier
+from adapters.uottawa_coop import ApplicationResult, ApplicationStatus, UOttawaCoopApplier
 from core.config import CoopSettings
 from core.errors import IndexLoginError, SessionExpiredError
 from core.notify import TelegramNotifier
-from engine.fit import FitChecker
+from engine.cv import CvMaker, parse_master
+from engine.fit import FitChecker, FitResult
 from engine.screening import ScreeningAnswerer
 from tests.fake_telegram import CHAT, TOKEN, FakeTelegram
 
@@ -1234,3 +1237,141 @@ def test_header_signin_button_with_formless_email_alert_does_not_block_posting(p
 
     result = bot.run(dry_run=True, max_applications=10, expand="no")[0]
     assert result.status is ApplicationStatus.DRY_RUN, result.reason
+
+
+class SpyFitChecker:
+    min_fit = 60
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    def evaluate(self, posting: Posting) -> FitResult:
+        self.seen.append(posting.title)
+        return FitResult(score=85, reasons=("match",), red_flags=(), source="llm")
+
+
+def _run_as(
+    bot: UOttawaCoopApplier, level: str, cv_dir: Path
+) -> tuple[dict[str, ApplicationResult], list[str]]:
+    """Dry run at an education level; returns results by title and the titles that reached fit scoring."""
+    master = parse_master({"name": "Jane", "projects": [{"name": "Bot", "bullets": ["Built a bot"]}]})
+    bot.cv_maker = CvMaker(master, None, cv_dir, lambda html, p: p.write_bytes(b"%PDF") and 1)
+    bot.fit_checker = spy = SpyFitChecker()
+    bot.profile = {"first_name": "Jane", "education_level": level}
+    results = {r.title: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    return results, spy.seen
+
+
+def _assert_ineligible(result: ApplicationResult, reason: str) -> None:
+    assert result.status is ApplicationStatus.SKIPPED_ELIGIBILITY
+    assert result.reason == reason
+    assert result.fit_score is None and result.cv_path == ""
+
+
+@pytest.mark.parametrize("level", ["undergraduate", "masters", "phd"])
+def test_doctoral_title_eligibility_skips_non_phd_before_fit_and_cv(portal, tmp_path, level):
+    doctoral, open_to_all = "Applied Scientist Intern, PhD (Summer 2027)", "ML Intern, BS/MS/PhD"
+    bot, fake = portal
+    _single_card(fake, {"id": 130, "title": doctoral}, {"id": 131, "title": open_to_all})
+
+    results, scored = _run_as(bot, level, tmp_path / "cvs")
+
+    assert results[open_to_all].status is ApplicationStatus.DRY_RUN, results[open_to_all].reason
+    if level == "phd":
+        assert results[doctoral].status is ApplicationStatus.DRY_RUN, results[doctoral].reason
+        assert scored == [doctoral, open_to_all]
+    else:
+        _assert_ineligible(results[doctoral], "requires doctoral enrolment")
+        assert scored == [open_to_all]
+        assert len(list((tmp_path / "cvs").iterdir())) == 1
+
+
+@pytest.mark.parametrize("level", ["undergraduate", "masters", "phd"])
+def test_graduate_only_eligibility_skips_undergraduate_before_fit_and_cv(portal, tmp_path, level):
+    bot, fake = portal
+    _single_card(fake, {"id": 132, "title": "Research Intern"})
+    fake.posting_overrides = {
+        132: (
+            200,
+            _posting_with("<p>Enrolled in a PhD or Master's program.</p><a href='/job/132/intro'>Apply</a>"),
+        )
+    }
+
+    results, scored = _run_as(bot, level, tmp_path / "cvs")
+
+    result = results["Research Intern"]
+    if level == "undergraduate":
+        _assert_ineligible(result, "requires graduate enrolment")
+        assert scored == [] and not (tmp_path / "cvs").exists()
+    else:
+        assert result.status is ApplicationStatus.DRY_RUN, result.reason
+        assert scored == ["Research Intern"] and result.cv_path.endswith("cv.pdf")
+
+
+@pytest.mark.parametrize(
+    ("requested", "final"),
+    [
+        ("https://acme.test/careers/job-123", "https://acme.test/careers#job-123"),
+        ("https://acme.test/careers", "https://www.acme.test/careers"),
+    ],
+    ids=["job-fragment", "www"],
+)
+def test_closed_postings_check_allows_redirect_to_the_same_posting(portal, requested, final):
+    bot, fake = portal
+    pages = {
+        requested: _bounce(final),
+        final.split("#")[0]: _posting_with('<a href="https://index.test/job/133/apply">Apply</a>'),
+    }
+    bot.context.route(
+        re.compile(r"^https://(www\.)?acme\.test/"),
+        lambda r: r.fulfill(body=pages[r.request.url.split("#")[0]], content_type="text/html"),
+    )
+    _single_card(fake, {"id": 133, "title": "Redirected Intern", "href": requested})
+
+    result = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+
+    assert result.status is ApplicationStatus.DRY_RUN, result.reason
+    assert "Why do you want this role? (100 words)" in result.answers
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        '<a href="http://[company-site]/apply">Apply now</a>',
+        '<div role="button" href="http://[company-site]/apply">Apply now</div>',
+    ],
+    ids=["apply-link", "fallback-control"],
+)
+def test_malformed_apply_href_does_not_abort_the_run(portal, control):
+    class PickApply(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "visible clickable elements" in system_prompt:
+                index = next(i["index"] for i in json.loads(user_input) if i["text"] == "Apply now")
+                return json.dumps({"index": index})
+            return super().query(system_prompt, user_input, timeout)
+
+    bot, fake = portal
+    bot.answerer = ScreeningAnswerer(PickApply(), "resume", {})
+    _single_card(fake, {"id": 134, "title": "Malformed Intern"}, {"id": 1, "title": "Healthy Intern"})
+    fake.posting_overrides = {134: (200, _posting_with(control))}
+
+    malformed, healthy = bot.run(dry_run=True, max_applications=10, expand="no")
+
+    assert malformed.status is ApplicationStatus.NO_APPLY_BUTTON, malformed.reason
+    assert healthy.status is ApplicationStatus.DRY_RUN, healthy.reason
+
+
+def test_hidden_nested_submit_with_validation_error_after_submit_is_error_and_not_recorded(portal):
+    bot, fake = portal
+    fake.after_submit = FORM.replace(
+        "<form",
+        "<p>Thank you for your interest</p><p>This field is required</p>"
+        "<button hidden><span>Submit</span></button><form",
+    )
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert len(fake.submitted) == 1
+    assert result.status is ApplicationStatus.ERROR
+    assert "form still open" in result.reason
+    assert bot._load_applied() == set()

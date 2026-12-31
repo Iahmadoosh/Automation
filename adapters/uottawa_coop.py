@@ -29,7 +29,6 @@ from adapters.apply_fallback import (
 )
 from adapters.browser_utils import click_and_follow, first_visible, goto_with_backoff, settle
 from adapters.coop_parsing import (
-    DOCTORAL_ELIGIBILITY_REASON,
     WINTER_2027_REASON,
     DocumentPrefs,
     FieldAction,
@@ -40,12 +39,12 @@ from adapters.coop_parsing import (
     RadioGroup,
     canonical_href,
     closed_posting_reason,
+    eligibility_skip_reason,
     group_by_location,
     group_radios,
     is_winter_2027_title,
     map_posting,
     plan_field,
-    requires_doctoral_enrolment,
     unreadable_posting_reason,
 )
 from adapters.coop_selectors import CoopSelectors
@@ -333,6 +332,12 @@ class UOttawaCoopApplier:
         index_sites = {_site(self.settings.base_url), _site(self._board_url), ""}
         return _site(url) not in index_sites and not self.navigator.is_sso_url(url)
 
+    def _is_direct_sso_href(self, base_url: str, raw_href: str) -> bool:
+        try:
+            return bool(raw_href) and self.navigator.is_sso_url(urljoin(base_url, raw_href))
+        except ValueError:  # malformed host, e.g. http://[company-site]/apply
+            return False
+
     @contextmanager
     def _employer_hops(self, start_url: str = "") -> Iterator[list[str]]:
         """Collect the employer URLs a navigation passes through, starting page included.
@@ -455,7 +460,7 @@ class UOttawaCoopApplier:
                 return "no_application_form", page, ""
             text = (button.inner_text() or button.get_attribute("value") or "").strip()
             raw_href = (button.get_attribute("href") or "").strip()
-            direct_sso = bool(raw_href and self.navigator.is_sso_url(urljoin(page.url, raw_href)))
+            direct_sso = self._is_direct_sso_href(page.url, raw_href)
             print(f"  Clicking '{text[:50]}'")
             with self._employer_hops(page.url) as hops:
                 page = click_and_follow(self.context, page, button)
@@ -545,9 +550,7 @@ class UOttawaCoopApplier:
             return "no_application_form", page, "", elements
         print(f"  Clicking fallback '{pick.element.text[:50]}'")
         locator = frame.locator(f'[data-coop-apply-idx="{pick.element.index}"]')
-        direct_sso = bool(
-            pick.element.href and self.navigator.is_sso_url(urljoin(page.url, pick.element.href))
-        )
+        direct_sso = self._is_direct_sso_href(page.url, pick.element.href)
         with self._employer_hops(page.url) as hops:
             outcome, after_page, detail = self._click_fallback_control(page, locator)
         if not hops and not direct_sso:
@@ -910,10 +913,12 @@ class UOttawaCoopApplier:
             education_level = (
                 str(self.profile.get("education_level") or DEFAULT_EDUCATION_LEVEL).strip().lower()
             )
-            eligibility_text = "\n".join(filter(None, (posting.level, posting.description)))
-            if education_level != "phd" and requires_doctoral_enrolment(eligibility_text):
+            skip_reason = eligibility_skip_reason(
+                posting.title, posting.description, education_level, posting.level
+            )
+            if skip_reason:
                 result.status = ApplicationStatus.SKIPPED_ELIGIBILITY
-                result.reason = DOCTORAL_ELIGIBILITY_REASON
+                result.reason = skip_reason
                 return result
             if not self._check_fit(posting, result):
                 return result
