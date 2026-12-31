@@ -44,17 +44,24 @@ Telegram. The job-hunt tool is the first feature. Every later feature reuses the
   - When no Apply button matches, the model picks from at most 50 controls, most relevant first.
   - Doctoral-only postings and "PhD or Master's" postings (for undergraduates) are skipped using the title,
     level and description. Master's-only wording without a PhD mention and ambiguous wording are kept.
-  - Closed-posting redirects: job links in URL fragments, and redirects that change only `http` to `https`
-    or `www`, no longer count as closed.
+  - Closed-posting redirects: job links in URL fragments (including slugs starting with board words such as
+    `#/job/search-engineer`), and redirects that change only `http` to `https` or `www`, no longer count as
+    closed. Malformed Apply links, redirect checks, and non-PDF card links are guarded so they do not abort
+    a run (malformed PDF-card links remain an open follow-up).
   - Fit scoring keeps the qualifications section when it cuts a posting to 3,500 characters, counts systems,
     distributed systems, compilers, ML infrastructure and web/front-end roles as CS, and sends
     `education_level` to the model.
 - **Milestone 2, Workday prefill (`adapters/workday.py`):**
   - Sign-in is manual only. Each site's session is kept in its own profile under `data/browser_profiles/`.
+  - Form steps with a `"Create Account/Sign In"` progress bar or a passive `"Protected by reCAPTCHA"` footer
+    no longer trigger false stops, while real sign-in/account-creation pages and real CAPTCHA challenges still
+    stop before filling.
   - Submit always needs an explicit approval. The Next button's label is checked in the same step as the
     click, line breaks are removed from single-line answers, and Apply is never clicked once the form has
     started.
-  - Legal and EEO answers on outside sites come only from `data/profile.json`.
+  - Recognised legal and EEO questions on outside sites come only from `data/profile.json` (preselected
+    portal defaults and option-only or surrounding-context legal fields on employer sites are not yet caught
+    there — tracked below).
   - **The selectors have never been checked against a live Workday tenant.** The test for this is a skipped
     placeholder.
 - **Milestone 3, offline end-to-end tests (`tests/test_e2e_offline.py`):**
@@ -65,17 +72,28 @@ Telegram. The job-hunt tool is the first feature. Every later feature reuses the
   - The browser resolves no hostnames (`--host-resolver-rules=MAP * ~NOTFOUND`), Python `requests` calls are
     blocked, and any request outside the fake pages fails the test. `tests/test_coop_flow.py` uses the same
     DNS block so the post-submit SSO redirect test never contacts Microsoft.
+- **Milestone 4 & PR #12 hardening (owner decisions & CI):**
+  - IndEX forms now match fixed rule 1: every submit requires explicit terminal or Telegram (`--approve phone`)
+    approval; `--approve auto` and `--yes` exit with a clear error and never submit.
+  - IndEX forms now match fixed rule 4: legal and EEO answers (English and French, with multi-context DOM
+    guards and preselected-default protection) come only from explicit `data/profile.json` values and never
+    reach the model.
+  - `requirements.txt` requires `playwright>=1.51`.
+  - CI runs four parallel jobs (`lint-and-unit`, `browser-coop-flow`, `browser-e2e-offline`, `browser-workday`)
+    with faster offline browser test fixtures (production waits unchanged).
+  - Updated `README.md`, `ROADMAP.md`, and `STATUS.md`.
 
 ## In progress
-- **Milestone 4, documentation:** this file and `README.md`.
-- **`integration/v1` is waiting for the owner:** a live dry run, then approval to merge into `main`.
+- **`integration/v1` is waiting for the owner:** a live preview and dry run, then approval to merge into `main`.
 
 ## Decisions for the owner
-- On IndEX forms, `--approve auto` and `--yes` submit without a per-application approval, which conflicts with
-  fixed rule 1. Outside sites already ignore both. Until this is decided, use `--approve phone` or the
-  terminal prompt.
-- On IndEX forms, the model may still answer legal questions such as work eligibility, which conflicts with
-  fixed rule 4. Outside sites already use only `data/profile.json`.
+- Both prior IndEX fixed-rule decisions (`--approve auto`/`--yes` disabled; IndEX legal and EEO answers
+  profile-only) and the `playwright>=1.51` floor were approved by the owner and implemented on
+  `integration/v1`.
+- **Follow-up for employer sites (fixed rule 4 gap):** `adapters/workday.py` (`WorkdayApplier.fill_step`,
+  used for Workday and non-Workday employer sites) still skips preselected legal defaults and checks only
+  the question label (not option labels or surrounding context), unlike IndEX. Decide whether to mirror
+  IndEX's preselected-default and multi-context guards on employer sites in a follow-up PR.
 
 ## Next, in order
 1. Test `integration/v1` on the real portal: a preview, then a dry run on the owner's PC, including one

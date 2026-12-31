@@ -37,8 +37,8 @@ first runs. See [ROADMAP.md](ROADMAP.md) for what's merged and what's next.
   word or character limit and picks multiple-choice answers, grounded in your resume. It answers
   UNSURE rather than guessing.
 - **Safe by default**: Preview mode never clicks Apply, the default dry run stops before Submit,
-  and live mode asks you to confirm every application unless you pass `--yes` or `--approve auto`
-  (see [Approval](#approval)).
+  and live mode always requires your explicit approval in the terminal or on Telegram (`--approve phone`)
+  before any Submit (see [Approval](#approval)).
 - **Employer sites**: Prefills Workday and other outside application forms, and never submits one
   without your explicit approval. You always sign in and create accounts yourself.
 - **Tailored CVs**: Builds a one-page PDF CV for each job from your master resume, using your local
@@ -49,7 +49,7 @@ first runs. See [ROADMAP.md](ROADMAP.md) for what's merged and what's next.
 
 ## Tech Stack
 - **Language**: Python 3.12+
-- **Automation**: Playwright
+- **Automation**: Playwright (`>=1.51`)
 - **LLM**: Local Qwen via LM Studio's REST API, optional Google Gemini API for CVs
 - **Environment**: Virtual Environment (`venv`), Git/GitHub
 
@@ -66,7 +66,7 @@ adapters/
                         sidebar filters, job-card scraping
   uottawa_coop.py       UOttawaCoopApplier: Ottawa-first loop, intermediary pages, form filling,
                         submit gate, search-expansion prompt
-  coop_approval.py      TelegramApprover (phone buttons) and strict auto-approve policy
+  coop_approval.py      TelegramApprover (phone buttons); auto_approve always refuses
   workday.py            WorkdayApplier: external ATS prefill, per-site profiles, explicit approval
   apply_fallback.py     Model-picked Apply button when no rule matches, sign-in page detection
   browser_utils.py      first_visible / click_and_follow (popup, tab or same page) / backoff goto
@@ -114,18 +114,19 @@ Besides your contact details, `program`, `year`, `coursework`, `skills` and `pro
 | Field | Values | Used for |
 | --- | --- | --- |
 | `education_level` | `undergraduate` (default), `masters` or `phd` | Skipping postings you can't apply to, and fit scoring |
-| `work_authorized` | `true` / `false` | "Are you authorized to work in Canada?" on employer sites |
-| `requires_sponsorship` | `true` / `false` | Sponsorship questions on employer sites |
-| `citizenship` | text matching the form's option | Citizenship questions on employer sites |
-| `eeo` | object with any of `gender`, `ethnicity`, `veteran_status`, `disability_status`, `self_identification` | Self-identification questions on employer sites |
+| `work_authorized` | `true` / `false` | "Are you authorized to work in Canada?" on IndEX and employer sites |
+| `requires_sponsorship` | `true` / `false` | Sponsorship questions on IndEX and employer sites |
+| `citizenship` | text matching the form's option | Citizenship questions on IndEX and employer sites |
+| `eeo` | object with any of `gender`, `ethnicity`, `veteran_status`, `disability_status`, `self_identification` | Self-identification questions on IndEX and employer sites |
 
 `requires_sponsorship`, `citizenship` and `eeo` aren't in the template; add them if you want those
-questions answered. On employer sites these answers come only from this file. A missing value, a work or
-study permit question, a work authorization or sponsorship question about another country, or wording that
-isn't clear is left for you.
-
-**IndEX forms don't follow this rule yet:** the model may answer legal questions there, such as work
-eligibility. Check those answers before you approve.
+questions answered. On IndEX forms, legal and self-identification answers (in English and French) come
+only from explicit values in this file, never reach the model, and preselected portal defaults are left
+for you rather than trusted. On employer sites, recognised legal/EEO questions also come only from this
+file, but preselected defaults and neutral questions whose legal meaning appears only in the options or
+surrounding text are not caught there yet — check those before approving. On both sites, a missing or
+unmatched value, a work or study permit question, a work authorization or sponsorship question about
+another country, or wording that isn't clear is left for you.
 
 ## uOttawa co-op (Experiential Learning -> IndEX)
 
@@ -171,8 +172,6 @@ python coop.py run                   # dry run (default): fill forms, click Next
 python coop.py run --live            # submit; asks "Submit this application? [y/N]" each time
 python coop.py run --live --approve phone  # approve or skip each application from Telegram
 python coop.py run --unattended --live --approve phone --cvs --expand yes  # headless unattended run
-python coop.py run --unattended --live --approve auto --expand no  # IndEX only: submits without asking you
-python coop.py run --live --yes      # IndEX only: no prompt unless a required field needs you
 python coop.py run --min-fit 70      # override COOP_MIN_FIT (default 60) for this run
 python coop.py run --expand no       # don't ask about non-Ottawa listings (or --expand yes)
 python coop.py run --max 20          # raise the per-run cap (default 5)
@@ -182,13 +181,16 @@ python coop.py inspect               # snapshot any pages to calibrate selectors
 
 Run `--preview` first, then a dry run, before going live. A dry run still types into real forms and
 clicks Next, so a site may save a draft. Every run writes `logs/coop/run-*.json`, and postings that reach
-preview, a form, a sign-in wall, or an error get a screenshot. When a step can't find what it needs, it saves
-a screenshot and the page HTML to `logs/coop/error-*` and names that file in the error message.
+preview, a form, a sign-in wall, an error, or have no Apply button/form get a screenshot. When a step can't
+find what it needs, it saves a screenshot and the page HTML to `logs/coop/error-*` and names that file in
+the error message.
 
 Never filled automatically: attestation checkboxes, unknown dropdowns, and short factual
-fields (GPA, availability). They're listed as "needs you". The exception is legal and self-identification
-fields on employer sites, filled only from your profile. Portal `confirm()` dialogs are always dismissed, so
-a dialog can't submit anything without you.
+fields (GPA, availability). They're listed as "needs you". The exception is recognised legal and
+self-identification fields (on both IndEX and employer sites), filled only from explicit values in
+`data/profile.json` (on employer sites, still check preselected defaults and option-only legal questions
+before approving). Portal `confirm()` dialogs are always dismissed, so a dialog can't submit anything
+without you.
 
 A Submit only counts as `submitted` when the page afterwards shows confirmation text
 (`submitted_regex`: "thank you", "application submitted/received", "already applied", and the
@@ -200,8 +202,10 @@ submit, check that the portal's confirmation page matches `submitted_regex`**; i
 
 ### Which postings are skipped
 - **Closed** (`posting_closed`): the page says the job is no longer available, or the link redirects to the
-  company's general job board. A redirect that only changes `http` to `https`, or adds or removes `www`,
-  doesn't count.
+  company's general job board. A redirect that only changes `http` to `https`, adds or removes `www`, or
+  points to a job slug in a URL fragment (including slugs starting with board words such as
+  `#/job/search-engineer`) doesn't count. Malformed Apply links, redirect checks, and non-PDF job-card
+  links are ignored safely instead of aborting the run (malformed PDF-card links remain an open follow-up).
 - **Not eligible** (`skipped_eligibility`): based on `education_level` and the posting's title, level and
   description. `undergraduate` skips postings open only to PhD students, or only to master's and PhD
   students; `masters` skips doctoral-only postings; `phd` skips none. Postings that ask only for a master's
@@ -226,18 +230,19 @@ approval requests and the run log. Before trusting unattended runs, review the f
 | --- | --- | --- |
 | Terminal (default with `--live`) | Asks before each Submit | Asks before each Submit |
 | `--approve phone` | Needs an Approve tap | Needs an Approve tap |
-| `--yes` | Submits without asking if no required field needs you | Still asks in the terminal |
-| `--approve auto` | Submits without asking if nothing needs you, no dialog was dismissed, and it was fit-scored | Never submits |
+| `--yes` / `--approve auto` | Disabled (exits with code 2; never submits) | Disabled (exits with code 2; never submits) |
 
-`--yes` only affects terminal approval. **Use the terminal or phone modes if you want to approve every
-submit.** The project rule in [ROADMAP.md](ROADMAP.md) is that nothing is submitted without an explicit
-approval; `--yes` and `--approve auto` don't follow it on IndEX yet.
+Every submission — on both IndEX and employer sites — requires an explicit approval in the terminal or via
+Telegram (`--approve phone`), matching fixed rule 1 in [ROADMAP.md](ROADMAP.md). Passing `--yes` or
+`--approve auto` exits immediately with a clear message before opening a browser.
 
 ### Workday and other employer sites
 - **Sign-in is always yours.** The tool never types employer passwords, creates accounts, or handles
   CAPTCHAs or email verification. At a Workday sign-in it asks you to sign in in the browser window, then waits for a
   **Continue** tap (phone) or `y` (terminal). `--unattended` has no visible window, so sign in to that site
-  during a normal run first. On other employer sites, a sign-in page is reported as `needs_you`.
+  during a normal run first. On other employer sites, a sign-in page is reported as `needs_you`. Form steps
+  carrying a `"Create Account/Sign In"` progress bar or a passive `"Protected by reCAPTCHA"` footer continue
+  normally, while real sign-in/account-creation pages and real CAPTCHA challenges still stop before filling.
 - **Workday sessions are saved per site** in `data/browser_profiles/<host>/` (git-ignored), with that site's
   session data and no passwords.
 - **Required fields it can't fill stop a Workday application** as `needs_you`, before any approval request.
@@ -368,13 +373,13 @@ each listing, so it only expires (after 3 hours without progress) when a previou
 - `--approve phone` (the recommended unattended mode) sends the tailored CV and cover letter, pre-submit
   screenshot, and a message with the job's location and deadline, the fit score with the minimum that applied,
   the fit reasons (matched and missing skills) and red flags, and answer previews (truncated at 400 characters
-  for essay answers and 200 for entered values), with **Approve** / **Skip** buttons. If a required field
-  needs you, phone mode skips it as `skipped_needs_review` without sending an approval request. It waits up to
-  `APPROVAL_TIMEOUT_MIN` minutes (default `30`; timeout or Telegram errors skip safely).
-- `--approve auto` submits IndEX forms **without asking you** when no field needs you, no portal dialog was
-  dismissed, and the posting passed fit scoring; anything else becomes `skipped_needs_review`.
-- Applications on employer sites, Workday included, always need your explicit approval (phone or
-  terminal), even with `--approve auto` or `--yes`.
+  for IndEX essay answers and 200 for entered values, including employer-site answers), with **Approve** /
+  **Skip** buttons. If a required field needs you (including a preselected legal default on IndEX), phone mode
+  skips it as `skipped_needs_review` on IndEX and non-Workday employer sites (or `needs_you` with a phone
+  alert on Workday) without sending an approval request. It waits up to `APPROVAL_TIMEOUT_MIN` minutes
+  (default `30`; timeout or Telegram errors skip safely).
+- `--approve auto` and `--yes` are disabled: passing either exits with configuration error code `2` and never
+  submits. Every application, on both IndEX and employer sites, requires explicit terminal or Telegram approval.
 
 **Exit codes (`coop.py`):** `0` success, `2` configuration error, `3` session expired or IndEX login
 failed, `4` portal layout changed, `5` notification error, `6` another run is already in progress
@@ -406,9 +411,11 @@ python -m ruff format --check .
   Python `requests` calls blocked so no real network traffic can leave the machine. `pytest` includes it, or
   run it alone with `python -m pytest -rs tests/test_e2e_offline.py`.
 
-No test uses the real portal or a real employer site (`tests/test_coop_flow.py` also blocks Chromium DNS
-resolution). The browser tests need Chromium (`playwright install chromium`); `tests/test_e2e_offline.py`
+No test uses the real portal or a real employer site (`tests/test_coop_flow.py` and `tests/test_workday.py`
+also block Chromium DNS resolution). The browser tests need Chromium (`playwright install chromium`); `tests/test_e2e_offline.py`
 fails if Chromium is missing, while the older browser test files skip without it.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs lint, a format check on the co-op and CV code, and the tests
-on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) runs four parallel jobs on every push and pull request:
+`lint-and-unit` (`ruff check .`, `ruff format --check .`, and unit/light browser tests),
+`browser-coop-flow` (`tests/test_coop_flow.py`), `browser-e2e-offline` (`tests/test_e2e_offline.py`), and
+`browser-workday` (`tests/test_workday.py`).
