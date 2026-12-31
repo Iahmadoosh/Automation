@@ -86,19 +86,42 @@ def test_legal_and_eeo_questions_never_guessed():
         )
         is None
     )
-    assert (
-        profile_attestation_value("Are you legally authorized to work in the United States?", full_profile)
-        is None
-    )
+    for foreign_q in (
+        "Are you legally authorized to work in the United States?",
+        "Are you legally authorized to work in the U.S.?",
+        "Are you legally authorized to work in U.S.A.?",
+        "Are you legally authorized to work in the U.K.?",
+        "Are you legally authorized to work in America?",
+        "Are you legally authorized to work in Ireland?",
+        "Will you now or in the future require sponsorship to work in the United States?",
+    ):
+        assert profile_attestation_value(foreign_q, full_profile) is None, foreign_q
+
+    # Work-permit and temporary-authorization questions are legal, never answered from work_authorized.
+    for permit_q in (
+        "Do you require a work permit to work in Canada?",
+        "Do you have a valid work permit?",
+        "Are you currently on a work permit?",
+        "Do you require work authorization?",
+        "Is your work authorization temporary?",
+        "Do you hold a study permit?",
+        "What is your visa status?",
+    ):
+        assert is_legal_or_eeo_question(permit_q), permit_q
+        assert profile_attestation_value(permit_q, full_profile) is None, permit_q
 
     # All common legal and self-ID phrasings must be recognized so they are never sent to the LLM.
     for phrasing in (
         "Are you authorized to work in Canada?",
         "Are you eligible to work in Canada?",
         "Are you legally entitled to work in Canada?",
-        "Do you have a valid work permit?",
+        "Do you have the legal right to work in Canada?",
+        "Are you legally able to work in Canada?",
         "Are you Hispanic or Latino?",
         "What is your sex?",
+        "What is your ethnic origin?",
+        "Do you identify as a racialized person?",
+        "Do you identify as transgender?",
         "Do you identify as a person of Aboriginal descent?",
         "Voluntary Self-Identification",
         "Do you identify as LGBTQ2S+?",
@@ -111,9 +134,13 @@ def test_attestation_choice_needs_one_whole_word_match():
     assert _match_choice(options, "Male") == ("2", "Male (he/him)")
     assert _match_choice(options, "No") is None
     assert _match_choice([("1", "Yes, as a citizen"), ("2", "Yes, on a permit")], "Yes") is None
-    # Positive profile values must never match negated options.
+    # Positive profile values must never match negated options (straight or curly apostrophes, non-*).
     assert _match_choice([("1", "I am not a veteran")], "veteran") is None
+    assert _match_choice([("1", "I don\u2019t identify as a veteran")], "veteran") is None
+    assert _match_choice([("1", "Non-veteran")], "veteran") is None
     assert _match_choice([("1", "No, I am not a citizen")], "citizen") is None
+    assert _match_choice([("1", "Non-citizen")], "citizen") is None
+    assert _match_choice([("1", "Non-Hispanic")], "Hispanic") is None
     assert _match_choice([("1", "Not male")], "male") is None
     assert _match_choice([("1", "No, I do not have a disability")], "Yes") is None
     assert _match_choice([("1", "Yes, I have a disability")], "Yes") == ("1", "Yes, I have a disability")
@@ -626,18 +653,84 @@ def test_workday_legal_questions_never_call_llm_and_checkboxes_do_not_contradict
         assert "Hispanic" in res.reason
         assert wd.submitted == []
 
-    # Contradictory disability checkboxes with disability_status=True must only tick Yes, never No.
+    # Contradictory disability checkboxes with disability_status=True must only tick Yes, never No,
+    # even when the No checkbox has value="yes".
     wd2 = WorkdayPortal()
     wd2.step2_extra = (
-        '<label><input type="checkbox" name="d1"> Yes, I have a disability</label>'
-        '<label><input type="checkbox" name="d2"> No, I do not have a disability</label>'
+        '<label><input type="checkbox" name="d1" value="d1"> Yes, I have a disability</label>'
+        '<label><input type="checkbox" name="d2" value="yes"> No, I do not have a disability</label>'
     )
     profile_dis = {**PROFILE, "disability_status": True}
     with _make_bot(tmp_path / "checkbox", wd2, profile_dis, FakeTelegram(answer="approve")) as bot2:
         res2 = bot2.run(dry_run=True, max_applications=5, expand="no")[0]
         assert res2.status is ApplicationStatus.DRY_RUN, res2.reason
-        assert wd2.step2_posts and "d1=on" in wd2.step2_posts[0]
-        assert "d2=on" not in wd2.step2_posts[0]
+        assert wd2.step2_posts and "d1=d1" in wd2.step2_posts[0]
+        assert "d2=" not in wd2.step2_posts[0]
+
+
+def test_workday_slow_spa_relabel_to_submit_never_bypasses_approval(tmp_path):
+    """A Next button disabled during a 4s SPA save and relabelled to Submit must stop at approval."""
+    spa_page = f"""<html><title>Application Questions</title><body>
+      <form id="f" method="post" action="{WD_BASE}/submitted">
+        <label for="q1">Why do you want this software developer internship? (100 words)</label>
+        <textarea id="q1" name="q1" required></textarea>
+        <button id="nav" data-automation-id="pageFooterNextButton" type="button">Save and Continue</button>
+      </form>
+      <script>
+        const btn = document.getElementById('nav');
+        let stage = 0;
+        btn.addEventListener('click', () => {{
+          if (stage === 0) {{
+            stage = 1;
+            btn.disabled = true;
+            setTimeout(() => {{
+              btn.textContent = 'Submit';
+              btn.type = 'submit';
+              btn.disabled = false;
+            }}, 4000);
+          }}
+        }});
+      </script></body></html>"""
+
+    for mode in ("dry", "phone_skip"):
+        wd = WorkdayPortal()
+        orig_handle = wd.handle
+
+        def custom_handle(route, *, _orig=orig_handle):
+            if urlparse(route.request.url).path == "/step2":
+                return route.fulfill(body=spa_page, content_type="text/html")
+            return _orig(route)
+
+        wd.handle = custom_handle
+        with _make_bot(tmp_path / mode, wd, PROFILE, FakeTelegram(answer="skip")) as bot:
+            res = bot.run(dry_run=(mode == "dry"), max_applications=5, expand="no")[0]
+            assert wd.submitted == [], f"{mode} submitted on delayed SPA relabel: {res.status} {res.reason}"
+            expected = ApplicationStatus.DRY_RUN if mode == "dry" else ApplicationStatus.SKIPPED_BY_USER
+            assert res.status is expected, res.reason
+
+
+def test_workday_multiline_model_answer_in_text_input_never_submits(tmp_path):
+    """A newline in an LLM answer for a single-line <input type=text> must not press Enter and submit."""
+
+    class MultilineLLM(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "UNSURE" in system_prompt:
+                return "1"
+            return "First paragraph about Python.\n\nSecond paragraph about systems."
+
+    wd = WorkdayPortal()
+    wd.review = (
+        f'<html><title>Review</title><body><form method="post" action="{WD_BASE}/submitted">'
+        '<label for="q_text">Describe a relevant software engineering project you built recently?</label>'
+        '<input id="q_text" type="text" name="q_text" required>'
+        '<button data-automation-id="bottom-navigation-submit-button" type="submit">Submit</button>'
+        "</form></body></html>"
+    )
+    with _make_bot(tmp_path, wd, PROFILE, FakeTelegram(answer="skip")) as bot:
+        bot.answerer = ScreeningAnswerer(MultilineLLM(), "Python resume", PROFILE)
+        res = bot.run(dry_run=True, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.DRY_RUN, res.reason
+        assert wd.submitted == []
 
 
 def test_workday_corrupt_saved_profile_does_not_abort_run(tmp_path):

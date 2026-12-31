@@ -12,6 +12,7 @@ Rules enforced here:
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,9 +72,24 @@ _NEXT_BUTTON_TEXT = re.compile(
     re.IGNORECASE,
 )
 _NEGATION_RE = re.compile(
-    r"\b(?:not|no|never|don'?t|do\s+not|prefer\s+not|decline|none|without)\b",
+    r"(?:\b(?:not|no|never|don't|do\s+not|prefer\s+not|decline|none|without|neither)\b|n't\b|\bnon[-\s])",
     re.IGNORECASE,
 )
+_ATOMIC_CLICK_NEXT_JS = r"""
+(el, pattern) => {
+  if (!el || !el.isConnected) return 'stale';
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || el.getClientRects().length === 0) {
+    return 'hidden';
+  }
+  const text = (el.innerText || el.value || el.getAttribute('aria-label') || '')
+    .replace(/\s+/g, ' ').trim();
+  if (!new RegExp(pattern, 'i').test(text)) return 'not_next';
+  el.click();
+  return 'clicked';
+}
+"""
 
 
 def _button_text(locator: Locator) -> str:
@@ -162,11 +178,13 @@ def _cookie_matches_host(domain: str, host: str) -> bool:
 
 
 def _match_choice(options: Sequence[tuple[str, str]], target: str) -> tuple[str, str] | None:
-    wanted = target.strip().lower()
+    wanted = target.replace("\u2019", "'").strip().lower()
     if not wanted:
         return None
     for value, text in options:
-        if text.strip().lower() == wanted or value.strip().lower() == wanted:
+        norm_text = text.replace("\u2019", "'").strip().lower()
+        norm_val = value.replace("\u2019", "'").strip().lower()
+        if norm_text == wanted or (norm_val and norm_val == wanted):
             return value, text
     # "Male" must not match "Female", nor "No" match "I do not know": whole words, one candidate only.
     whole = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)", re.IGNORECASE)
@@ -174,7 +192,8 @@ def _match_choice(options: Sequence[tuple[str, str]], target: str) -> tuple[str,
     partial = [
         (value, text)
         for value, text in options
-        if whole.search(text) and (wanted_negative or not _NEGATION_RE.search(text))
+        if whole.search(text.replace("\u2019", "'"))
+        and (wanted_negative or not _NEGATION_RE.search(text.replace("\u2019", "'")))
     ]
     return partial[0] if len(partial) == 1 else None
 
@@ -284,10 +303,15 @@ class WorkdayApplier:
 
     def _type_into(self, locator: Locator, value: str) -> bool:
         locator.scroll_into_view_if_needed()
+        tag = locator.evaluate("el => el.tagName.toLowerCase()")
+        if tag != "textarea":
+            # Never send newlines into single-line <input>: press_sequentially would press Enter and submit.
+            value = re.sub(r"[\r\n]+", " ", value).strip()
         locator.fill(value)
         if locator.input_value() != value:
             locator.fill("")
-            locator.press_sequentially(value, delay=15)
+            safe = re.sub(r"[\r\n]+", " ", value) if tag != "textarea" else value
+            locator.press_sequentially(safe, delay=15)
         return locator.input_value() == value
 
     def _fill_legal_or_eeo_field(
@@ -321,8 +345,8 @@ class WorkdayApplier:
             result.entered_values[name] = match[1]
             return True
         if form_field.type == "checkbox":
-            # Only tick a legal/self-ID checkbox when its own option text matches the explicit value.
-            if _match_choice([(form_field.value or "", form_field.label)], explicit) is not None:
+            # Match checkbox label only (never value attribute) so value="yes" cannot tick a "No, ..." option.
+            if _match_choice([("", form_field.label)], explicit) is not None:
                 locator.check()
                 result.entered_values[name] = form_field.label or "Checked"
             else:
@@ -506,6 +530,54 @@ class WorkdayApplier:
         settle(page)
         self.throttle.pause()
 
+    def _wait_if_next_disabled(self, page: Page, timeout_s: float = 15.0) -> None:
+        """Wait while a Save & Continue / Next button is disabled during an in-flight SPA save."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self._visible(page, self.wd.submit_button, 100) is not None:
+                return
+            btn = self._visible(page, self.wd.next_button, 100)
+            if btn is None:
+                return
+            try:
+                disabled = btn.evaluate("el => !!el.disabled || el.getAttribute('aria-disabled') === 'true'")
+            except PlaywrightError:
+                return
+            if not disabled:
+                return
+            page.wait_for_timeout(200)
+
+    def _click_next_atomically(self, page: Page, button: Locator, timeout_ms: int = 2000) -> bool:
+        """Atomically verify label + enabled state in JS and click Next so a relabel to Submit cannot race."""
+        self._wait_if_next_disabled(page)
+        if self._visible(page, self.wd.submit_button, 100) is not None:
+            return False
+        before_url = page.url
+        before_body = page.inner_text("body")[:2000]
+        outcome = ""
+        try:
+            with page.expect_navigation(wait_until="load", timeout=timeout_ms):
+                outcome = button.evaluate(_ATOMIC_CLICK_NEXT_JS, _NEXT_BUTTON_TEXT.pattern)
+        except PlaywrightError:
+            if not outcome:
+                return False
+        if outcome != "clicked":
+            return False
+        settle(page)
+        if page.url == before_url:
+            self._wait_if_next_disabled(page)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if (
+                    page.url != before_url
+                    or self._visible(page, self.wd.submit_button, 100) is not None
+                    or page.inner_text("body")[:2000] != before_body
+                ):
+                    break
+                page.wait_for_timeout(150)
+        self.throttle.pause()
+        return True
+
     # ------------------------------------------------------------------ main flow
 
     def apply(
@@ -680,7 +752,7 @@ class WorkdayApplier:
                 return result
 
             if next_btn is not None:
-                self._click_and_settle(page, next_btn)
+                self._click_next_atomically(page, next_btn)
                 continue
 
             if fields_seen == 0:

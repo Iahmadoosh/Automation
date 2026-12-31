@@ -362,8 +362,19 @@ def closed_posting_reason(requested_url: str, final_url: str, body_text: str) ->
 _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"\b(?:(?:legally\s+)?(?:authoriz\w*|eligib\w*|entitled|permitted)\s+to\s+work"
-            r"|work\s+authoriz\w*|work\s+permit)\b",
+            r"\b(?:work\s+permit|study\s+permit|visa\s+status"
+            r"|require\s+work\s+authoriz\w*|temporary\s+work\s+authoriz\w*"
+            r"|work\s+authoriz\w*\s+(?:status|type|expir\w*|temporary))\b",
+            re.IGNORECASE,
+        ),
+        "work_permit_status",
+    ),
+    (
+        re.compile(
+            r"\b(?:(?:legally\s+)?(?:authoriz\w*|eligib\w*|entitled|permitted|able)\s+to\s+work"
+            r"|legal\s+right\s+to\s+work|work\s+authoriz\w*"
+            r"|autoris[ée]s?\s+[àa]\s+travailler|droit\s+(?:l[ée]gal\s+)?de\s+travailler"
+            r"|admissible\s+[àa]\s+travailler)\b",
             re.IGNORECASE,
         ),
         "work_authorized",
@@ -380,13 +391,13 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "citizenship",
     ),
     (
-        re.compile(r"\b(?:gender|pronouns?|sex)\b", re.IGNORECASE),
+        re.compile(r"\b(?:gender|pronouns?|sex|transgender)\b", re.IGNORECASE),
         "gender",
     ),
     (
         re.compile(
-            r"\b(?:race|ethnicity|hispanic|latino|latina|latinx|visible\s+minority"
-            r"|indigenous|aboriginal|first\s+nations|m[ée]tis|inuit)\b",
+            r"\b(?:race|racializ\w*|ethnic(?:ity|\s+origin)|hispanic|latino|latina|latinx"
+            r"|visible\s+minority|indigenous|aboriginal|first\s+nations|m[ée]tis|inuit)\b",
             re.IGNORECASE,
         ),
         "ethnicity",
@@ -405,16 +416,33 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 _OTHER_COUNTRY_RE = re.compile(
-    r"\b(?:united\s+states|u\.s\.a?\.|usa|united\s+kingdom|u\.k\.|european\s+union"
-    r"|australia|germany|france|india|china|japan|mexico)\b",
+    r"(?<!\w)(?:u\.s\.a?\.?|u\.k\.?)(?!\w)"
+    r"|\b(?:united\s+states|usa|america|united\s+kingdom|european\s+union|europe"
+    r"|ireland|england|scotland|wales|australia|germany|france|india|china|japan|mexico"
+    r"|singapore|netherlands|switzerland|brazil|spain|italy|poland|sweden|israel|korea)\b",
     re.IGNORECASE,
 )
 _OTHER_COUNTRY_CODE_RE = re.compile(r"\b(?:US|UK|EU)\b")
+_NAMED_NON_CANADA_PLACE_RE = re.compile(
+    r"\b(?:in|for|within)\s+(?:the\s+)?"
+    r"(?!(?:Canada|Canadian|Ontario|Quebec|Qu[ée]bec|Ottawa|Toronto|Montreal|Montr[ée]al"
+    r"|Vancouver|Alberta|British\s+Columbia|Manitoba|Saskatchewan|Nova\s+Scotia"
+    r"|New\s+Brunswick|Newfoundland|Prince\s+Edward\s+Island)\b)"
+    r"[A-Z][A-Za-z.]{1,}"
+)
 
 
 def is_legal_or_eeo_question(question: str) -> bool:
     """True for legal attestations (work auth, sponsorship, citizenship) or EEO/demographic questions."""
     return any(pattern.search(question) for pattern, _ in _LEGAL_EEO_PATTERNS)
+
+
+def _mentions_non_canada_country(question: str) -> bool:
+    return bool(
+        _OTHER_COUNTRY_RE.search(question)
+        or _OTHER_COUNTRY_CODE_RE.search(question)
+        or _NAMED_NON_CANADA_PLACE_RE.search(question)
+    )
 
 
 def profile_attestation_value(question: str, profile: Mapping) -> str | None:
@@ -425,9 +453,9 @@ def profile_attestation_value(question: str, profile: Mapping) -> str | None:
     if len(matched_keys) != 1:
         return None
     key = matched_keys[0]
-    if key == "work_authorized" and (
-        _OTHER_COUNTRY_RE.search(question) or _OTHER_COUNTRY_CODE_RE.search(question)
-    ):
+    if key == "work_permit_status":
+        return None
+    if key in ("work_authorized", "requires_sponsorship") and _mentions_non_canada_country(question):
         return None
     eeo = profile.get("eeo") if isinstance(profile.get("eeo"), Mapping) else {}
     raw = profile.get(key)

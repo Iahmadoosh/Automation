@@ -592,10 +592,15 @@ class UOttawaCoopApplier:
 
     def _type_into(self, locator: Locator, value: str) -> bool:
         locator.scroll_into_view_if_needed()
+        tag = locator.evaluate("el => el.tagName.toLowerCase()")
+        if tag != "textarea":
+            # Never send newlines into single-line <input>: press_sequentially would press Enter and submit.
+            value = re.sub(r"[\r\n]+", " ", value).strip()
         locator.fill(value)
         if locator.input_value() != value:
             locator.fill("")
-            locator.press_sequentially(value, delay=15)
+            safe = re.sub(r"[\r\n]+", " ", value) if tag != "textarea" else value
+            locator.press_sequentially(safe, delay=15)
         return locator.input_value() == value
 
     def _execute(self, page: Page, plan: FieldPlan, job: JobContext, result: ApplicationResult) -> None:
