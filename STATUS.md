@@ -31,7 +31,7 @@ Integration branch: `integration/v1` (never push to or merge into `main`)
 ### Milestone 4: Documentation
 | Task | Scope | Status | Branch / Commit | Verification |
 | --- | --- | --- | --- | --- |
-| M4 | Update `README.md` and `ROADMAP.md` (from `origin/docs/roadmap`) to reflect offline-tested vs live-confirmed state | **Merged (final verification running)** | `t3/docs-milestone-4-readme-roadmap` -> `1612815` | `ruff check .`: exit 0; `ruff format --check .`: exit 0; final `pytest -rs` running on `integration/v1` |
+| M4 | Update `README.md` and `ROADMAP.md` (from `origin/docs/roadmap`) to reflect offline-tested vs live-confirmed state | **Merged & Verified** | `t3/docs-milestone-4-readme-roadmap` -> `1612815` | `pytest -rs`: 541 passed, 1 skipped (`test_live_workday_tenant_dom_selectors`, pre-existing live placeholder; all browser tests ran), exit 0; `ruff check .`: exit 0; `ruff format --check .`: exit 0 |
 
 ## Decisions
 - **Base commit `0f1bd7f`**: Created `integration/v1` from `origin/fix/apply-detection-eligibility` (`0f1bd7f`) rather than the local unpushed commit `3b872b1` on `fix/apply-detection-eligibility`, per lead instructions; unset upstream tracking on `integration/v1` to avoid pushing to `fix/apply-detection-eligibility`.
