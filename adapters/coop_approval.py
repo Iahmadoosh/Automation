@@ -1,4 +1,4 @@
-"""Submit approvals for unattended runs: a tap on your phone (Telegram buttons) or a strict auto policy.
+"""Submit approvals for unattended runs: a tap on your phone (Telegram buttons), or a policy that refuses.
 
 Both are UOttawaCoopApplier `approver` hooks: called with the filled-in ApplicationResult right
 before Submit, they return an Approval. Anything uncertain is refused, never guessed.
@@ -14,10 +14,14 @@ from core.errors import NotifyError
 from core.notify import TelegramNotifier
 
 POLL_S = 25  # long-poll length; Telegram allows up to 50
+AUTO_SUBMIT_DISABLED = (
+    "automatic submission is disabled: approve every application yourself, in the terminal (default) "
+    "or on Telegram (--approve phone)"
+)
 
 
 def review_reasons(result: ApplicationResult) -> list[str]:
-    """Why the auto policy refuses this application; empty means it may be submitted.
+    """What needs a human look in this application; empty never means it may be submitted unasked.
 
     An empty model answer is already a ManualItem ("model returned no answer"), and postings
     under COOP_MIN_FIT are skipped before the form, so a missing score means fit was never checked.
@@ -31,10 +35,9 @@ def review_reasons(result: ApplicationResult) -> list[str]:
 
 
 def auto_approve(result: ApplicationResult) -> Approval:
-    reasons = review_reasons(result)
-    if reasons:
-        return Approval(False, "auto", now_iso(), "; ".join(reasons), needs_review=True)
-    return Approval(True, "auto", now_iso())
+    """Never approves: every submit needs an explicit terminal or Telegram approval."""
+    reason = "; ".join([*review_reasons(result), AUTO_SUBMIT_DISABLED])
+    return Approval(False, "auto", now_iso(), reason, needs_review=True)
 
 
 def approval_text(result: ApplicationResult) -> str:

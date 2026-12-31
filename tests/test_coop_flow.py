@@ -7,8 +7,10 @@ dashboard --(IndEX Jobs card, popup)--> IndEX login (User Type=Student) --> job 
 import argparse
 import json
 import re
+import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -17,7 +19,13 @@ import coop
 from adapters.coop_approval import TelegramApprover, auto_approve
 from adapters.coop_parsing import Posting
 from adapters.coop_selectors import CoopSelectors, load_selectors
-from adapters.uottawa_coop import ApplicationResult, ApplicationStatus, Approval, UOttawaCoopApplier
+from adapters.uottawa_coop import (
+    ApplicationResult,
+    ApplicationStatus,
+    Approval,
+    ManualItem,
+    UOttawaCoopApplier,
+)
 from core.config import CoopSettings
 from core.errors import IndexLoginError, SessionExpiredError
 from core.notify import TelegramNotifier
@@ -169,16 +177,36 @@ class Portal:
         return route.fulfill(status=404, body="missing")
 
 
-@pytest.fixture
-def portal(tmp_path):
-    fake = Portal()
+@pytest.fixture(scope="module")
+def browser():
     with sync_api.sync_playwright() as p:
         try:
             # HTTP redirects skip context.route, so no hostname may resolve: routed pages don't need DNS.
-            browser = p.chromium.launch(headless=True, args=["--host-resolver-rules=MAP * ~NOTFOUND"])
+            launched = p.chromium.launch(headless=True, args=["--host-resolver-rules=MAP * ~NOTFOUND"])
         except sync_api.Error as exc:
             pytest.skip(f"Chromium not installed: {exc}")
-        context = browser.new_context()
+        yield launched
+        launched.close()
+
+
+@pytest.fixture(autouse=True)
+def fast_polling(monkeypatch):
+    """Same waits and conditions, polled more often; routed HTML loads nothing after `load`."""
+    fast_time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: time.sleep(min(s, 0.02)))
+    monkeypatch.setattr("adapters.browser_utils.time", fast_time)
+    wait_for_load_state = sync_api.Page.wait_for_load_state
+
+    def without_quiet_period(page, state="load", **kwargs) -> None:
+        wait_for_load_state(page, "load" if state == "networkidle" else state, **kwargs)
+
+    monkeypatch.setattr(sync_api.Page, "wait_for_load_state", without_quiet_period)
+
+
+@pytest.fixture
+def portal(browser, tmp_path):
+    fake = Portal()
+    context = browser.new_context()
+    try:
         context.route(re.compile(r"^https://(exp|index)\.test/.*"), fake.handle)
         settings = CoopSettings(
             base_url="https://exp.test", dashboard_url="https://exp.test/dashboard",
@@ -193,13 +221,15 @@ def portal(tmp_path):
         )  # fmt: skip
         prompts: list[str] = []
         bot = UOttawaCoopApplier(
-            context, context.new_page(), settings, CoopSelectors(), {"first_name": "Jane"},
+            context, context.new_page(), settings, CoopSelectors(),
+            {"first_name": "Jane", "work_authorized": True},
             ScreeningAnswerer(FakeLLM(), "resume", {}), confirm=lambda q: prompts.append(q) or True,
             interactive=False,
         )  # fmt: skip
         bot.prompts = prompts
         yield bot, fake
-        browser.close()
+    finally:
+        context.close()
 
 
 def test_dry_run_ottawa_only_fills_forms_and_never_submits(portal):
@@ -254,7 +284,7 @@ def _alerting_run(bot, notifier) -> int:
     return coop._run(bot, args, bot.settings, "live", notifier)
 
 
-def test_unattended_auto_approve_skips_uncertain_forms_and_submits_clean_ones(portal):
+def test_auto_approve_never_submits_uncertain_or_clean_forms(portal):
     bot, fake = portal
     bot.confirm = lambda _: pytest.fail("unattended runs must never prompt")
     bot.answerer = ScreeningAnswerer(SilentLLM(), "resume", {})
@@ -262,12 +292,10 @@ def test_unattended_auto_approve_skips_uncertain_forms_and_submits_clean_ones(po
 
     uncertain = bot.run(dry_run=False, max_applications=10, expand="no")[0]
     assert uncertain.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
-    assert "model returned no answer" in uncertain.reason and "model unsure" in uncertain.reason
-    assert uncertain.approval.by == "auto" and fake.submitted == []
+    assert "model returned no answer" in uncertain.reason and "no fit score" in uncertain.reason
+    assert uncertain.approval.by == "auto"
 
     bot.answerer = ScreeningAnswerer(FakeLLM(), "resume", {})
-    unscored = bot.run(dry_run=False, max_applications=10, expand="no")[0]
-    assert unscored.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW and unscored.reason == "no fit score"
 
     def scored(result):  # stands in for the fit checker, which records the score before the form
         result.fit_score = 90
@@ -275,8 +303,10 @@ def test_unattended_auto_approve_skips_uncertain_forms_and_submits_clean_ones(po
 
     bot.approver = scored
     clean = bot.run(dry_run=False, max_applications=10, expand="no")[0]
-    assert clean.status is ApplicationStatus.SUBMITTED and clean.approval.approved
-    assert len(fake.submitted) == 1
+    assert clean.manual == [] and clean.fit_score == 90
+    assert clean.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW and not clean.approval.approved
+    assert "automatic submission is disabled" in clean.reason
+    assert fake.submitted == [] and bot._load_applied() == set()
 
 
 def test_phone_approval_end_to_end(portal):
@@ -359,13 +389,17 @@ def test_live_submit_confirmed_by_page_is_recorded(portal):
     assert not list(bot.settings.applied_log_path.parent.glob("*.tmp"))
 
 
-def test_auto_confirm_submits_complete_form_without_prompting(portal):
+@pytest.mark.parametrize("answer", [False, True], ids=["declined", "accepted"])
+def test_auto_confirm_never_replaces_the_prompt_on_a_complete_form(portal, answer):
     bot, fake = portal
-    results = bot.run(dry_run=False, max_applications=1, expand="no", auto_confirm=True)
+    bot.confirm = lambda prompt: bot.prompts.append(prompt) or answer
+    result = bot.run(dry_run=False, max_applications=1, expand="no", auto_confirm=True)[0]
 
-    assert results[0].status is ApplicationStatus.SUBMITTED
-    assert bot.prompts == []
-    assert len(fake.submitted) == 1
+    assert result.manual == []
+    assert bot.prompts == ["  Submit this application? [y/N]: "]
+    assert result.approval.by == "terminal"
+    assert result.status is (ApplicationStatus.SUBMITTED if answer else ApplicationStatus.DECLINED)
+    assert len(fake.submitted) == len(bot._load_applied()) == int(answer)
 
 
 def test_auto_confirm_still_prompts_when_required_field_unanswered(portal):
@@ -404,7 +438,7 @@ def test_low_fit_skips_before_form_filling_and_cv_generation(portal, tmp_path):
     assert not (tmp_path / "cvs").exists()
 
 
-def test_fit_checker_populates_score_for_phone_approval_and_auto_approve(portal):
+def test_fit_checker_populates_score_for_phone_approval_and_auto_refusal(portal):
     class HighFitLLM:
         name = "fake-high"
 
@@ -421,13 +455,13 @@ def test_fit_checker_populates_score_for_phone_approval_and_auto_approve(portal)
     assert phone_result.fit_score == 88 and phone_result.fit_source == "llm"
     assert "Fit: 88/100" in telegram.texts()[0]
 
-    # Reset applied log so auto-approve can also submit cleanly using the real FitChecker.
+    # Reset applied log so the auto policy sees the same clean, really scored form.
     bot.settings.applied_log_path.unlink(missing_ok=True)
     bot.approver = auto_approve
     auto_result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
-    assert auto_result.status is ApplicationStatus.SUBMITTED
+    assert auto_result.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
     assert auto_result.fit_score == 88 and auto_result.approval.by == "auto"
-    assert len(fake.submitted) == 2
+    assert len(fake.submitted) == 1  # only the phone-approved one
 
 
 def test_multi_term_scrapes_both_terms_shares_cap_and_skips_missing_term(portal, capsys):
@@ -1446,6 +1480,7 @@ def test_employer_form_needs_explicit_approval_and_never_guesses_legal_answers(p
         return auto_approve(result)
 
     bot.approver = score_then_auto
+    bot.profile = {"first_name": "Jane"}
     refused = bot.run(dry_run=False, max_applications=1, expand="no")[0]
     assert refused.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
     assert "explicit Approve" in refused.reason
@@ -1475,3 +1510,813 @@ def test_employer_form_whose_next_page_is_workday_switches_to_the_workday_flow(p
 
     assert result.status is ApplicationStatus.DRY_RUN, result.reason
     assert result.external_url == workday
+
+
+LEGAL_QUESTION = "Are you legally eligible to work in Canada?"
+LEGAL_NOTE = "legal/self-identification - add explicit value to profile.json"
+REQUIRED_LEGAL_FORM = FORM.replace('name="elig"', 'name="elig" required')
+
+
+class NoLegalLLM(FakeLLM):
+    """Writes the essay answer; any other prompt means a legal/EEO question reached the model."""
+
+    def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+        if "UNSURE" in system_prompt or "Why do you want this role?" not in user_input:
+            pytest.fail(f"legal/EEO question sent to the model: {user_input}")
+        return super().query(system_prompt, user_input, timeout)
+
+
+def _with_fields(extra: str) -> str:
+    return FORM.replace('<button type="submit">', f'{extra}<button type="submit">')
+
+
+def test_index_legal_radio_without_profile_value_needs_you_and_blocks_phone_approval(portal, capsys):
+    bot, fake = portal
+    fake.form = REQUIRED_LEGAL_FORM
+    bot.profile = {"first_name": "Jane"}
+    bot.answerer = ScreeningAnswerer(NoLegalLLM(), "resume", {})
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    phone = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert phone.manual == [ManualItem(LEGAL_QUESTION, LEGAL_NOTE, True)]
+    assert LEGAL_QUESTION not in phone.answers and LEGAL_QUESTION not in phone.entered_values
+    assert phone.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW and LEGAL_QUESTION in phone.reason
+    assert telegram.calls == []
+
+    bot.approver = None
+    bot.confirm = lambda prompt: bool(bot.prompts.append(prompt))
+    capsys.readouterr()
+    terminal = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    out = capsys.readouterr().out
+    assert f"[needs you, REQUIRED] {LEGAL_QUESTION} - {LEGAL_NOTE}" in out
+    assert "Fix the fields above in the browser window before confirming." in out
+    assert terminal.status is ApplicationStatus.DECLINED and len(bot.prompts) == 1
+    assert fake.submitted == []
+
+
+@pytest.mark.parametrize(("authorized", "answer"), [(True, "Yes"), (False, "No")])
+def test_index_legal_radio_is_answered_from_profile_without_the_llm(portal, authorized, answer):
+    bot, fake = portal
+    # No value attributes: every radio reports "on", so only the label identifies the option.
+    fake.form = REQUIRED_LEGAL_FORM.replace(' value="yes"', "").replace(' value="no"', ' id="no"')
+    bot.profile = {"first_name": "Jane", "work_authorized": authorized}
+    bot.answerer = ScreeningAnswerer(NoLegalLLM(), "resume", {})
+    picked: list[bool] = []
+
+    def confirm(prompt: str) -> bool:
+        picked.append(bot.context.pages[-1].locator("#no").is_checked())
+        return False
+
+    bot.confirm = confirm
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.manual == []
+    assert result.answers[LEGAL_QUESTION] == result.entered_values[LEGAL_QUESTION] == answer
+    assert picked == [not authorized]
+
+
+def test_index_legal_radio_without_a_matching_option_needs_you(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        "<fieldset><legend>Citizenship</legend>"
+        '<label><input type="radio" name="cit" value="1" required> Permanent resident</label>'
+        '<label><input type="radio" name="cit" value="2" required> Other</label></fieldset>'
+    )
+    bot.profile = {"first_name": "Jane", "work_authorized": True, "citizenship": "Canadian"}
+    bot.answerer = ScreeningAnswerer(NoLegalLLM(), "resume", {})
+
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+
+    assert result.manual == [ManualItem("Citizenship", "no option matching profile value 'Canadian'", True)]
+    assert "Citizenship" not in result.answers
+
+
+LEGAL_FIELDS = """
+  <label for="spon">Will you require visa sponsorship?</label><select id="spon" name="spon" required>
+    <option value="">-- Select --</option><option value="1">Yes</option><option value="0">No</option></select>
+  <label for="eth">What is your ethnicity? Please describe it in your own words.</label>
+  <textarea id="eth" name="eth" required></textarea>
+  <label for="gen">Gender</label><input id="gen" name="gen" required>
+  <label><input type="checkbox" name="d1" value="d1"> Yes, I have a disability</label>
+  <label><input type="checkbox" name="d2" value="yes"> No, I do not have a disability</label>"""
+SPONSOR, ETHNICITY = (
+    "Will you require visa sponsorship?",
+    "What is your ethnicity? Please describe it in your own words.",
+)
+
+
+def test_index_legal_fields_come_only_from_profile(portal):
+    bot, fake = portal
+    fake.form = _with_fields(LEGAL_FIELDS)
+    bot.profile = {
+        "first_name": "Jane",
+        "work_authorized": True,
+        "requires_sponsorship": False,
+        "disability_status": True,
+        "eeo": {"ethnicity": "Prefer not to say", "gender": "Woman"},
+    }
+    bot.answerer = ScreeningAnswerer(NoLegalLLM(), "resume", {})
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    expected = {
+        LEGAL_QUESTION: "Yes",
+        SPONSOR: "No",
+        ETHNICITY: "Prefer not to say",
+        "Gender": "Woman",
+        "Yes, I have a disability": "Yes, I have a disability",
+    }
+    assert result.entered_values == expected
+    assert expected.items() <= result.answers.items()
+    assert [m.label for m in result.manual] == ["No, I do not have a disability"]
+    assert result.status is ApplicationStatus.SUBMITTED, result.reason
+    sent = parse_qs(fake.submitted[0])
+    assert (sent["spon"], sent["eth"], sent["gen"]) == (["0"], ["Prefer not to say"], ["Woman"])
+    assert sent["d1"] == ["d1"] and "d2" not in sent
+
+
+def test_index_legal_fields_without_profile_values_all_need_you(portal):
+    bot, fake = portal
+    fake.form = _with_fields(LEGAL_FIELDS)
+    bot.answerer = ScreeningAnswerer(NoLegalLLM(), "resume", {})
+
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+
+    assert result.manual == [
+        ManualItem(SPONSOR, LEGAL_NOTE, True),
+        ManualItem(ETHNICITY, LEGAL_NOTE, True),
+        ManualItem("Gender", LEGAL_NOTE, True),
+        ManualItem("Yes, I have a disability", LEGAL_NOTE, False),
+        ManualItem("No, I do not have a disability", LEGAL_NOTE, False),
+    ]
+    assert result.entered_values == {LEGAL_QUESTION: "Yes"}
+
+
+PRESELECTED = """
+  <label for="spon">Will you require visa sponsorship?</label><select id="spon" name="spon" required>
+    <option value="1">Yes</option><option value="0">No</option></select>
+  <fieldset><legend>Are you a veteran?</legend>
+    <label><input type="radio" name="vet" value="1" checked> Yes</label>
+    <label><input type="radio" name="vet" value="0"> No</label></fieldset>
+  <label><input type="checkbox" name="dis" value="1" checked> Yes, I have a disability</label>
+  <label for="gen">Gender</label><input id="gen" name="gen" value="Man">"""
+
+
+def test_index_preselected_legal_answers_are_not_trusted(portal):
+    bot, fake = portal
+    fake.form = _with_fields(PRESELECTED)
+    bot.answerer = ScreeningAnswerer(NoLegalLLM(), "resume", {})
+
+    unknown = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+    assert [m.label for m in unknown.manual] == [
+        SPONSOR,
+        "Yes, I have a disability",
+        "Gender",
+        "Are you a veteran?",
+    ]
+    assert all(m.required for m in unknown.manual)
+    assert all("portal preselected" in m.note for m in unknown.manual)
+
+    # Phone Approve must refuse optional preselected legal answers instead of calling them "Left empty".
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+    blocked = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert blocked.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert fake.submitted == []
+    assert not any("Left empty" in t for t in telegram.texts())
+
+    bot.approver = None
+    bot.profile = {
+        **bot.profile,
+        "requires_sponsorship": False,
+        "veteran_status": False,
+        "disability_status": True,
+        "eeo": {"gender": "Woman"},
+    }
+    known = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert known.manual == [] and known.status is ApplicationStatus.SUBMITTED, known.reason
+    sent = parse_qs(fake.submitted[0])
+    assert (sent["spon"], sent["vet"], sent["dis"], sent["gen"]) == (["0"], ["0"], ["1"], ["Woman"])
+
+
+def test_index_legal_inputs_that_cannot_hold_the_profile_text_need_you(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        '<label for="cd">Citizenship date</label><input id="cd" type="date" name="cd">'
+        '<label for="cp">Proof of citizenship</label><input id="cp" type="file" name="cp">'
+        '<label for="ro">Gender</label><input id="ro" name="ro" readonly>'
+    )
+    bot.profile = {**bot.profile, "citizenship": "Canadian", "eeo": {"gender": "Woman"}}
+
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.DRY_RUN, result.reason
+    assert [m.label for m in result.manual] == ["Citizenship date", "Proof of citizenship", "Gender"]
+
+
+@pytest.mark.parametrize(
+    ("html_field", "field_name"),
+    [
+        (
+            '<div class="form-group"><p>Are you legally eligible to work in Canada?</p>'
+            '<label><input type="radio" name="q3" value="1"> Yes</label>'
+            '<label><input type="radio" name="q3" value="0"> No</label></div>',
+            "q3",
+        ),
+        (
+            "<div><p>Are you legally eligible to work in Canada?</p>"
+            '<label><input type="radio" name="q3" value="1"> Yes</label>'
+            '<label><input type="radio" name="q3" value="0"> No</label></div>',
+            "q3",
+        ),
+        (
+            "<fieldset><legend>Which of these applies to you?</legend>"
+            '<label><input type="radio" name="st" value="1"> Canadian citizen</label>'
+            '<label><input type="radio" name="st" value="2"> Permanent resident</label>'
+            '<label><input type="radio" name="st" value="3"> Study permit</label></fieldset>',
+            "st",
+        ),
+        (
+            '<p>Describe your citizenship and work permit status</p><textarea name="q9"></textarea>',
+            "q9",
+        ),
+        (
+            '<fieldset><legend>Disability</legend><label for="d">Please describe</label>'
+            '<textarea id="d" name="d"></textarea></fieldset>',
+            "d",
+        ),
+        (
+            "<fieldset><legend>Application questions</legend>"
+            "<p>Are you legally eligible to work in Canada?</p>"
+            '<label><input type="radio" name="q" value="1"> Yes</label>'
+            '<label><input type="radio" name="q" value="0"> No</label></fieldset>',
+            "q",
+        ),
+        (
+            "<h3>Screening questions</h3><table><tr><td>Are you legally eligible to work in Canada?</td>"
+            '<td><label><input type="radio" name="q" value="1"> Yes</label>'
+            '<label><input type="radio" name="q" value="0"> No</label></td></tr></table>',
+            "q",
+        ),
+        (
+            "<fieldset><legend>Additional questions</legend>"
+            "<p>Describe your citizenship and work permit status</p>"
+            '<textarea name="q"></textarea></fieldset>',
+            "q",
+        ),
+        (
+            "<p>Describe your citizenship and work permit status</p>"
+            '<textarea name="q" placeholder="Type your answer here"></textarea>',
+            "q",
+        ),
+    ],
+    ids=[
+        "form-group-p-radio",
+        "plain-div-radio",
+        "legal-option-labels",
+        "unlabelled-textarea",
+        "legend-textarea",
+        "generic-legend-p-radio",
+        "table-td-radio",
+        "generic-legend-p-textarea",
+        "placeholder-textarea",
+    ],
+)
+def test_index_unresolved_or_legend_legal_fields_never_call_llm(portal, html_field, field_name):
+    class StrictNoExtraLLM(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "Why do you want this role?" in user_input:
+                return super().query(system_prompt, user_input, timeout)
+            raise AssertionError(f"LLM must not answer unresolved or legal field: {user_input}")
+
+    bot, fake = portal
+    fake.form = _with_fields(html_field)
+    bot.profile = {"first_name": "Jane", "work_authorized": False}
+    bot.answerer = ScreeningAnswerer(StrictNoExtraLLM(), "resume", {})
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMITTED, result.reason
+    sent = parse_qs(fake.submitted[0])
+    # Either profile answered "No" ("0") after resolving the real legal question, or left ManualItem & blank.
+    if sent.get(field_name) == ["0"]:
+        assert result.entered_values.get("Are you legally eligible to work in Canada?") == "No"
+    else:
+        assert result.manual, f"expected ManualItem for {field_name}"
+        assert field_name not in sent or sent[field_name] == [""]
+
+
+@pytest.mark.parametrize(
+    "html_field",
+    [
+        "<fieldset><legend>Do you have a disability?</legend>"
+        '<label><input type="checkbox" name="d" value="yes" checked> Yes</label></fieldset>',
+        "<p>Do you have a disability?</p>"
+        '<label><input type="checkbox" name="q" value="1" checked> Yes</label>',
+        '<p>Do you have a disability?</p><input type="checkbox" name="q" value="1" checked>',
+        '<p>Are you a veteran?</p><select name="q"><option value="1" selected>Yes</option>'
+        '<option value="0">No</option></select>',
+        '<p>Describe your disability</p><textarea name="q">None</textarea>',
+    ],
+    ids=[
+        "legend-checkbox",
+        "p-yes-checkbox",
+        "p-unlabelled-checkbox",
+        "p-preselected-select",
+        "p-prefilled-textarea",
+    ],
+)
+def test_index_prechecked_legal_checkbox_under_legend_blocks_phone_submit(portal, html_field):
+    bot, fake = portal
+    fake.form = _with_fields(html_field)
+    bot.profile = {"first_name": "Jane", "work_authorized": True, "disability_status": False}
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert result.manual and result.manual[0].required is True
+    assert fake.submitted == []
+
+
+@pytest.mark.parametrize(
+    ("html_field", "field_name", "profile_extra"),
+    [
+        (
+            '<label><input type="checkbox" name="d" value="1">'
+            " I have a disability (no documentation needed)</label>",
+            "d",
+            {"disability_status": False},
+        ),
+        (
+            '<label><input type="checkbox" name="s" value="1">'
+            " I will require visa sponsorship (no current permit)</label>",
+            "s",
+            {"requires_sponsorship": False},
+        ),
+        (
+            '<label for="dis">Do you have a disability?</label><select id="dis" name="dis" required>'
+            '<option value="">-- Select --</option>'
+            '<option value="y">Yes, I have a disability (no accommodation needed)</option>'
+            '<option value="n">I don\'t have a disability</option></select>',
+            "dis",
+            {"disability_status": False},
+        ),
+        (
+            '<label for="dis">Do you have a disability?</label><select id="dis" name="dis" required>'
+            '<option value="">No selection</option>'
+            '<option value="y">Yes</option></select>',
+            "dis",
+            {"disability_status": False},
+        ),
+        (
+            "<fieldset><legend>Will you require visa sponsorship?</legend>"
+            '<label><input type="radio" name="spon" value="no" required> Yes</label></fieldset>',
+            "spon",
+            {"requires_sponsorship": False},
+        ),
+        (
+            '<label for="dis">Do you have a disability?</label><select id="dis" name="dis" required>'
+            '<option value="0">No answer</option><option value="1">Yes</option>'
+            '<option value="2">I do not have a disability</option></select>',
+            "dis",
+            {"disability_status": False},
+        ),
+        (
+            '<label for="dis">Do you have a disability?</label><select id="dis" name="dis" required>'
+            '<option value="0">No value selected</option><option value="1">Yes</option></select>',
+            "dis",
+            {"disability_status": False},
+        ),
+    ],
+    ids=[
+        "checkbox-disability-no-doc",
+        "checkbox-sponsorship-no-permit",
+        "select-yes-no-accommodation",
+        "select-empty-no-selection",
+        "radio-value-no-labelled-yes",
+        "select-no-answer",
+        "select-no-value-selected",
+    ],
+)
+def test_index_profile_no_never_picks_affirmative_or_placeholder_legal_option(
+    portal, html_field, field_name, profile_extra
+):
+    bot, fake = portal
+    fake.form = _with_fields(html_field)
+    bot.profile = {"first_name": "Jane", "work_authorized": True, **profile_extra}
+    bot.answerer = ScreeningAnswerer(NoLegalLLM(), "resume", {})
+
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+
+    assert result.manual, f"expected ManualItem for {field_name}"
+    assert all(field_name not in k.lower() for k in result.entered_values if k != LEGAL_QUESTION)
+    assert len(result.entered_values) == 1  # only the form's base LEGAL_QUESTION
+
+
+def test_index_non_telegram_custom_approver_cannot_auto_submit(portal):
+    bot, fake = portal
+    bot.approver = lambda _: Approval(True, "auto", "2026-01-01T00:00:00Z")
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert fake.submitted == []
+
+
+def test_index_non_legal_radio_model_unsure_records_manual_item(portal):
+    class UnsureRadioLLM(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "UNSURE" in system_prompt:
+                return "UNSURE"
+            return super().query(system_prompt, user_input, timeout)
+
+    bot, fake = portal
+    fake.form = _with_fields(
+        "<fieldset><legend>Preferred office location</legend>"
+        '<label><input type="radio" name="loc" value="k" required> Kanata</label>'
+        '<label><input type="radio" name="loc" value="d" required> Downtown</label></fieldset>'
+    )
+    bot.answerer = ScreeningAnswerer(UnsureRadioLLM(), "resume", {})
+
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+
+    assert result.manual == [ManualItem("Preferred office location", "model unsure - choose yourself", True)]
+
+
+def test_index_eeo_banner_above_layout_table_does_not_block_normal_fields(portal):
+    bot, fake = portal
+    fake.form = (
+        '<form method="post" action="/submitted">'
+        "<p>We welcome applicants of any gender, race or disability.</p>"
+        '<table><tr><td><label for="fn">First Name</label></td><td><input id="fn" name="fn"></td></tr>'
+        '<tr><td><label for="q1">Why do you want this role?</label></td>'
+        '<td><textarea id="q1" name="q1"></textarea></td></tr></table>'
+        '<button type="submit">Submit Application</button></form>'
+    )
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+    assert result.manual == []
+    assert "Why do you want this role?" in result.answers
+
+    # Without a table, an EEO banner before a labelled Last Name input must still let Last Name be filled.
+    fake.form = (
+        '<form method="post" action="/submitted">'
+        "<p>We welcome applicants of any gender, race or disability.</p>"
+        '<label for="ln">Last Name</label><input id="ln" name="ln">'
+        '<label for="q1">Why do you want this role?</label><textarea id="q1" name="q1"></textarea>'
+        '<button type="submit">Submit Application</button></form>'
+    )
+    bot.profile = {"first_name": "Jane", "last_name": "Doe", "work_authorized": True}
+    res2 = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert res2.status is ApplicationStatus.SUBMITTED, res2.reason
+    assert res2.manual == []
+    assert parse_qs(fake.submitted[0]).get("ln") == ["Doe"]
+
+    # Prefilled Last Name directly under an EEO banner must also stay skipped cleanly in phone mode.
+    fake.submitted.clear()
+    bot.settings.applied_log_path.unlink(missing_ok=True)
+    fake.form = (
+        '<form method="post" action="/submitted">'
+        "<p>We welcome applicants of any gender, race or disability.</p>"
+        '<label for="ln">Last Name</label><input id="ln" name="ln" value="Doe">'
+        '<label for="q1">Why do you want this role?</label><textarea id="q1" name="q1"></textarea>'
+        '<button type="submit">Submit Application</button></form>'
+    )
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+    res3 = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert res3.status is ApplicationStatus.SUBMITTED, res3.reason
+    assert res3.manual == []
+    assert parse_qs(fake.submitted[0]).get("ln") == ["Doe"]
+
+
+def test_index_optional_legal_select_with_placeholder_option_stays_optional_in_phone_mode(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        '<label for="vet">Are you a veteran?</label><select id="vet" name="vet">'
+        '<option value="0">-- Select --</option><option value="1">Yes</option>'
+        '<option value="2">No</option></select>'
+    )
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMITTED, result.reason
+    assert result.manual == [ManualItem("Are you a veteran?", LEGAL_NOTE, False)]
+
+
+def test_index_preselected_choose_not_to_disclose_blocks_phone_submit(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        '<label for="vet">Are you a veteran?</label><select id="vet" name="vet">'
+        '<option value="0" selected>Choose not to disclose</option><option value="1">Yes</option></select>'
+    )
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    blocked = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert blocked.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert blocked.manual and blocked.manual[0].required is True
+    assert fake.submitted == []
+
+
+@pytest.mark.parametrize(
+    ("html_field", "field_name"),
+    [
+        (
+            "<fieldset><legend>Are you legally eligible to work in Canada?</legend>"
+            "<p>Please select one.</p>"
+            '<label><input type="radio" name="q" value="1"> Yes</label>'
+            '<label><input type="radio" name="q" value="0"> No</label></fieldset>',
+            "q",
+        ),
+        (
+            "<fieldset><legend>Are you legally eligible to work in Canada?</legend><span>*</span>"
+            '<label><input type="radio" name="q" value="1"> Yes</label>'
+            '<label><input type="radio" name="q" value="0"> No</label></fieldset>',
+            "q",
+        ),
+        (
+            '<div class="form-group">'
+            '<label class="control-label">Are you legally eligible to work in Canada?</label>'
+            '<span class="help">Required</span>'
+            '<label><input type="radio" name="q" value="1"> Yes</label>'
+            '<label><input type="radio" name="q" value="0"> No</label></div>',
+            "q",
+        ),
+        (
+            "<p>Are you legally eligible to work in Canada?</p><p>Please select one.</p>"
+            '<label><input type="radio" name="q" value="1"> Yes</label>'
+            '<label><input type="radio" name="q" value="0"> No</label>',
+            "q",
+        ),
+        (
+            "<table><tr><td>Are you legally eligible to work in Canada?</td><td>*</td>"
+            '<td><label><input type="radio" name="q" value="1"> Yes</label>'
+            '<label><input type="radio" name="q" value="0"> No</label></td></tr></table>',
+            "q",
+        ),
+        (
+            "<fieldset><legend>Disability</legend><p>Optional section</p>"
+            '<label for="d">Please explain</label><textarea id="d" name="d"></textarea></fieldset>',
+            "d",
+        ),
+    ],
+    ids=[
+        "legend-hint-p-radios",
+        "legend-star-radios",
+        "form-group-help-radios",
+        "p-question-hint-p-radios",
+        "td-question-star-radios",
+        "legend-disability-hint-textarea",
+    ],
+)
+def test_index_hint_text_never_hides_legal_question_from_guard(portal, html_field, field_name):
+    class FailOnExtraLLM(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "Why do you want this role?" in user_input:
+                return super().query(system_prompt, user_input, timeout)
+            raise AssertionError(f"LLM must never answer legal field behind hint: {user_input}")
+
+    bot, fake = portal
+    fake.form = _with_fields(html_field)
+    bot.profile = {"first_name": "Jane", "work_authorized": False}
+    bot.answerer = ScreeningAnswerer(FailOnExtraLLM(), "resume", {})
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMITTED, result.reason
+    sent = parse_qs(fake.submitted[0])
+    if field_name == "q" and sent.get("q") == ["0"]:
+        assert result.entered_values.get(LEGAL_QUESTION) == "No"
+    else:
+        assert result.manual, f"expected ManualItem for {field_name}"
+        assert sent.get(field_name) != ["1"]
+
+
+@pytest.mark.parametrize(
+    "html_field",
+    [
+        "<fieldset><legend>Do you have a disability?</legend><p>Optional section</p>"
+        '<label><input type="radio" name="d" value="1" checked> Yes</label>'
+        '<label><input type="radio" name="d" value="0"> No</label></fieldset>',
+        "<fieldset><legend>Do you have a disability?</legend><p>Optional section</p>"
+        '<label for="d">Response</label><select id="d" name="d">'
+        '<option value="1" selected>Yes</option><option value="0">No</option></select></fieldset>',
+        "<fieldset><legend>Do you have a disability?</legend><p>Optional section</p>"
+        '<label><input type="checkbox" name="d" value="1" checked> I do</label></fieldset>',
+    ],
+    ids=["legend-hint-preselected-radio", "legend-hint-preselected-select", "legend-hint-prechecked-box"],
+)
+def test_index_hint_text_never_hides_preselected_legal_default(portal, html_field):
+    bot, fake = portal
+    fake.form = _with_fields(html_field)
+    bot.profile = {"first_name": "Jane", "work_authorized": True}
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert result.manual and any(m.required for m in result.manual)
+    assert fake.submitted == []
+
+
+def test_index_ul_radios_after_paragraph_question_still_resolve_from_profile(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        "<p>Will you require visa sponsorship?</p>"
+        '<ul><li><label><input type="radio" name="sp" value="1"> Yes</label></li>'
+        '<li><label><input type="radio" name="sp" value="0"> No</label></li></ul>'
+    )
+    bot.profile = {"first_name": "Jane", "work_authorized": True, "requires_sponsorship": False}
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert result.status is ApplicationStatus.SUBMITTED, result.reason
+    assert result.entered_values.get(SPONSOR) == "No"
+    assert parse_qs(fake.submitted[0]).get("sp") == ["0"]
+
+
+@pytest.mark.parametrize(
+    ("html_field", "field_name"),
+    [
+        (
+            '<p>Do you have a disability?</p><label for="d">Please explain</label>'
+            '<textarea id="d" name="d"></textarea>',
+            "d",
+        ),
+        (
+            '<p>Are you legally eligible to work in Canada?</p><label for="d">Please explain</label>'
+            '<textarea id="d" name="d"></textarea>',
+            "d",
+        ),
+        (
+            '<p>Do you have a disability?</p><label>Please explain <textarea name="d"></textarea></label>',
+            "d",
+        ),
+        (
+            '<p>Do you have a disability?</p><div><label for="d">Please explain</label>'
+            '<textarea id="d" name="d"></textarea></div>',
+            "d",
+        ),
+        (
+            '<p>Do you have a disability?</p><label for="d">Please explain</label>'
+            '<div><textarea id="d" name="d"></textarea></div>',
+            "d",
+        ),
+        (
+            '<p>Do you have a disability?</p><div><label for="d">Please explain</label>'
+            '<small>Max 100 words</small><textarea id="d" name="d"></textarea></div>',
+            "d",
+        ),
+        (
+            '<p>Do you have a disability?</p><div><input type="hidden" name="h" value="1">'
+            '<label for="d">Please explain</label><textarea id="d" name="d"></textarea></div>',
+            "d",
+        ),
+        (
+            '<p>Do you have a disability?</p><section><label for="d">Please explain</label>'
+            '<textarea id="d" name="d"></textarea></section>',
+            "d",
+        ),
+        (
+            '<p>Do you have a disability?</p><div><div><div><label for="d">Please explain</label>'
+            '<textarea id="d" name="d"></textarea></div></div></div>',
+            "d",
+        ),
+    ],
+    ids=[
+        "p-disability-label-textarea",
+        "p-workauth-label-textarea",
+        "p-disability-wrapping-label-textarea",
+        "p-disability-div-label-textarea",
+        "p-disability-label-div-textarea",
+        "p-disability-div-hint-textarea",
+        "p-disability-div-hidden-textarea",
+        "p-disability-section-textarea",
+        "p-disability-3-divs-textarea",
+    ],
+)
+def test_index_legal_paragraph_above_generically_labelled_textarea_never_calls_llm(
+    portal, html_field, field_name
+):
+    class FailOnExtraLLM(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "Why do you want this role?" in user_input:
+                return super().query(system_prompt, user_input, timeout)
+            raise AssertionError(f"LLM must not answer legal textarea: {user_input}")
+
+    bot, fake = portal
+    fake.form = _with_fields(html_field)
+    bot.answerer = ScreeningAnswerer(FailOnExtraLLM(), "resume", {})
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+    assert result.manual and field_name not in result.answers
+
+
+@pytest.mark.parametrize(
+    "html_field",
+    [
+        '<p>Do you have a disability?</p><label for="d">Response</label>'
+        '<select id="d" name="d"><option value="1" selected>Yes</option>'
+        '<option value="0">No</option></select>',
+        '<p>What is your citizenship?</p><label for="d">Response</label>'
+        '<input id="d" name="d" value="Canadian">',
+        '<p>Do you have a disability?</p><div><label for="d">Response</label>'
+        '<select id="d" name="d"><option value="1" selected>Yes</option>'
+        '<option value="0">No</option></select></div>',
+        "<p>What is your ethnicity?</p>"
+        '<label><input type="checkbox" name="e_w" value="1"> White</label>'
+        '<label><input type="checkbox" name="e_a" value="1" checked> Asian</label>',
+        "<p>Do you have a disability?</p>"
+        '<label><input type="checkbox" name="d_y" value="1"> Yes</label>'
+        '<label><input type="checkbox" name="d_x" value="1" checked> Prefer not to say</label>',
+        "<p>What is your ethnicity?</p><div>"
+        '<label><input type="checkbox" name="e_w" value="1"> White</label>'
+        '<label><input type="checkbox" name="e_a" value="1" checked> Asian</label></div>',
+        "<p>What is your ethnicity?</p>"
+        + "".join(
+            f'<label><input type="checkbox" name="e_{i}" value="1"> Opt {i}</label><br>' for i in range(9)
+        )
+        + '<label><input type="checkbox" name="e_9" value="1" checked> Asian</label>',
+        "<p>What is your ethnicity?</p>"
+        '<label><input type="checkbox" name="e1" value="1"> White</label>'
+        "<small>Including European</small>"
+        '<label><input type="checkbox" name="e2" value="1" checked> Asian</label>',
+        "<p>What is your ethnicity?</p>"
+        '<input type="checkbox" name="e1" aria-label="White"><span>White</span>'
+        '<input type="checkbox" name="e2" aria-label="Asian" checked><span>Asian</span>',
+    ],
+    ids=[
+        "p-disability-labelled-preselected-select",
+        "p-citizenship-labelled-prefilled-input",
+        "p-disability-div-labelled-preselected-select",
+        "p-ethnicity-distinct-named-prechecked-box",
+        "p-disability-distinct-named-prechecked-box",
+        "p-ethnicity-shared-div-checkboxes",
+        "p-ethnicity-long-checkbox-list",
+        "p-ethnicity-inline-hint-between-checkboxes",
+        "p-ethnicity-aria-label-span-checkboxes",
+    ],
+)
+def test_index_legal_paragraph_above_labelled_preselected_field_blocks_phone_submit(portal, html_field):
+    bot, fake = portal
+    fake.form = _with_fields(html_field)
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert result.status is ApplicationStatus.SKIPPED_NEEDS_REVIEW
+    assert result.manual and any(m.required for m in result.manual)
+    assert fake.submitted == []
+
+
+def test_index_generic_table_heading_preserves_distinct_row_radio_questions(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        "<h3>Screening questions</h3><table>"
+        "<tr><td>Are you willing to relocate?</td>"
+        '<td><label><input type="radio" name="r1" value="y"> Yes</label>'
+        '<label><input type="radio" name="r1" value="n"> No</label></td></tr>'
+        '<tr><td>Do you have a car?</td><td><label><input type="radio" name="r2" value="y"> Yes</label>'
+        '<label><input type="radio" name="r2" value="n"> No</label></td></tr></table>'
+    )
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+    assert "Are you willing to relocate?" in result.answers
+    assert "Do you have a car?" in result.answers
+
+
+def test_index_earlier_legal_radio_group_does_not_leak_into_next_normal_radio_group(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        "<p>Do you have a disability?</p>"
+        '<label><input type="radio" name="dis" value="1"> Yes</label>'
+        '<label><input type="radio" name="dis" value="0"> No</label>'
+        "<p>Are you willing to relocate?</p>"
+        '<label><input type="radio" name="rel" value="1"> Yes</label>'
+        '<label><input type="radio" name="rel" value="0"> No</label>'
+    )
+    result = bot.run(dry_run=True, max_applications=1, expand="no")[0]
+    assert [m.label for m in result.manual] == ["Do you have a disability?"]
+    assert "Are you willing to relocate?" in result.answers
+
+
+def test_index_earlier_legal_checkbox_group_does_not_leak_into_next_normal_checkbox_group(portal):
+    bot, fake = portal
+    fake.form = _with_fields(
+        "<p>Do you have a disability?</p>"
+        '<label><input type="checkbox" name="d_y" value="1"> Yes</label>'
+        "<p>Which tools do you know?</p>"
+        '<label><input type="checkbox" name="t_py" value="1" checked> Python</label>'
+        "<h3>Preferences</h3>"
+        '<label><input type="checkbox" name="pref" value="1" checked> Email me about jobs</label>'
+    )
+    telegram = FakeTelegram(answer="approve")
+    bot.approver = TelegramApprover(TelegramNotifier(TOKEN, CHAT, post=telegram.post, get=telegram.get))
+    result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
+    assert result.status is ApplicationStatus.SUBMITTED, result.reason
+    assert [m.label for m in result.manual] == ["Do you have a disability?"]

@@ -5,7 +5,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
@@ -42,9 +42,11 @@ from adapters.coop_parsing import (
     eligibility_skip_reason,
     group_by_location,
     group_radios,
+    is_legal_or_eeo_question,
     is_winter_2027_title,
     map_posting,
     plan_field,
+    profile_attestation_value,
     unreadable_posting_reason,
 )
 from adapters.coop_selectors import CoopSelectors
@@ -60,6 +62,23 @@ from engine.screening import JobContext, ScreeningAnswerer, ScreeningQuestion
 MAX_FORM_STEPS = 8
 MAX_FILL_PASSES = 3
 MAX_ADVANCE_HOPS = 4
+LEGAL_NOTE = "legal/self-identification - add explicit value to profile.json"
+_FREE_TEXT_TYPES = frozenset({"text", "textarea", "email", "tel", "url", "search"})
+_LEGAL_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|no|never|don't|do\s+not|prefer\s+not|decline|none|without|neither)\b|n't\b|\bnon[-\s])",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_OPTION_RE = re.compile(
+    r"^(?:no\s+(?:selection|value\s+selected|answer|response|preference)"
+    r"|none\s+selected|(?:please\s+)?select\b|choose\b|-+)",
+    re.IGNORECASE,
+)
+# Narrower than _PLACEHOLDER_OPTION_RE: "Choose not to disclose" / "No answer" are real preselected values.
+_SELECT_PROMPT_RE = re.compile(
+    r"^(?:--+|(?:please\s+)?select\b|choose\s+(?:one|an\s+option)\b"
+    r"|no\s+(?:selection|value\s+selected)\b|none\s+selected\b)",
+    re.IGNORECASE,
+)
 FETCH_BASE64_JS = r"""
 async (url) => {
   const r = await fetch(url, {credentials: 'include'});
@@ -106,18 +125,76 @@ ENUMERATE_FIELDS_JS = r"""
     root = forms.sort((a, b) => score(b) - score(a))[0] || document;
   }
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-  const groupLabel = (el, own) => {
+  const collectContexts = (el, own, type) => {
+    const seen = new Set();
+    const structural = [];
+    const local = [];
+    const add = (bucket, raw) => {
+      const t = clean(typeof raw === 'string' ? raw : raw && raw.innerText);
+      if (t && t !== own && !seen.has(t)) {
+        seen.add(t);
+        bucket.push(t.slice(0, 400));
+      }
+    };
+    const isChoice = type === 'radio' || type === 'checkbox';
     const fs = el.closest('fieldset');
-    const legend = fs && fs.querySelector('legend');
-    const box = el.closest('table, ul, .radio-group, [role=radiogroup]');
-    const prev = box && box.previousElementSibling;
+    add(structural, fs && fs.querySelector('legend'));
     const row = el.closest('.form-group, .question, .control-group');
-    const head = row && row.querySelector('.control-label, .question-text, label:not([for])');
-    for (const c of [legend, prev, head, box && box.getAttribute('aria-label')]) {
-      const t = clean(typeof c === 'string' ? c : c && c.innerText);
-      if (t && t !== own) return t.slice(0, 400);
+    add(
+      structural,
+      row && row.querySelector(
+        '.control-label, .question-text, label:not([for]):not(:has(input, select, textarea))'
+      )
+    );
+    const box = el.closest('table, ul, .radio-group, [role=radiogroup]');
+    const isChoiceBox = box && isChoice
+      && !box.querySelector('textarea, select, input[type="text"], input[type="email"]');
+    if (isChoiceBox) {
+      add(structural, box.previousElementSibling);
+      add(structural, box.getAttribute('aria-label'));
     }
-    return '';
+    const td = el.closest('td');
+    const tr = td && td.closest('tr');
+    if (td && tr) {
+      let cell = td.previousElementSibling;
+      while (cell) {
+        if (!cell.querySelector('input, textarea, select')) add(local, cell);
+        cell = cell.previousElementSibling;
+      }
+    }
+    const ownLabels = el.labels ? Array.from(el.labels) : [];
+    const anchor = el.closest('label') && el.closest('label').contains(el) ? el.closest('label') : el;
+    // Adds preceding text above `start`; returns false once another question's control is reached.
+    const controlSel = 'input:not([type="hidden"]), textarea, select';
+    // Inline text between checkboxes captions an option; block text starts a new question.
+    let blockText = false;
+    const walkSiblings = start => {
+      for (let sib = start.previousElementSibling; sib; sib = sib.previousElementSibling) {
+        if (sib.tagName === 'BR' || ownLabels.includes(sib)) continue;
+        if (type === 'checkbox' && sib.control && sib.control.type === 'checkbox') {
+          if (blockText) return false;
+          continue;
+        }
+        const other = sib.matches && sib.matches(controlSel)
+          ? sib
+          : (sib.querySelector && sib.querySelector(controlSel));
+        if (!other) {
+          add(local, sib);
+          if (clean(sib.innerText) && !sib.matches('span, small, em, i')) blockText = true;
+          continue;
+        }
+        const sameList = (type === 'checkbox' && other.type === 'checkbox' && !blockText)
+          || (isChoice && el.name && other.name === el.name);
+        if (!sameList) return false;
+      }
+      return true;
+    };
+    let node = anchor;
+    while (node && node !== root && walkSiblings(node) && !local.some(t => t.includes('?'))) {
+      node = node.parentElement;
+    }
+    const primary = local.find(t => t.includes('?')) || structural[0] || local[0] || '';
+    return { groupLabel: primary, structuralContexts: structural, siblingContexts: local };
   };
   const sectionHeading = el => {
     for (let node = el; node && node !== root; node = node.parentElement) {
@@ -142,16 +219,18 @@ ENUMERATE_FIELDS_JS = r"""
         .map(id => (document.getElementById(id) || {}).innerText || '').join(' ');
     }
     if (!label) {
-      const row = el.closest('tr, .form-group, .control-group, fieldset, li');
-      const head = row && row.querySelector('th, label, legend, .control-label');
-      if (head) label = head.innerText;
+      const row = el.closest('tr, .form-group, .control-group, li');
+      const head = row && row.querySelector('th, label, .control-label');
+      if (head && !head.contains(el) && !head.querySelector('input, select, textarea')) {
+        label = head.innerText;
+      }
     }
-    if (!label) label = el.getAttribute('placeholder') || '';
     label = clean(label);
     if (type === 'file') {
       const heading = sectionHeading(el);  // may be the input's own label
       if (!label.includes(heading)) label = clean(`${heading} ${label}`);
     }
+    const ctx = collectContexts(el, label, type);
     el.setAttribute('data-coop-idx', String(idx));
     out.push({
       idx, tag: el.tagName.toLowerCase(), type, name: el.name || '', label,
@@ -160,7 +239,9 @@ ENUMERATE_FIELDS_JS = r"""
       value: el.value || '', checked: !!el.checked,
       options: el.tagName === 'SELECT'
         ? Array.from(el.options).map(o => ({value: o.value, text: clean(o.text)})) : [],
-      group_label: (type === 'radio' || type === 'checkbox') ? groupLabel(el, label) : '',
+      group_label: ctx.groupLabel,
+      structural_contexts: ctx.structuralContexts,
+      sibling_contexts: ctx.siblingContexts,
     });
     idx++;
   }
@@ -279,6 +360,61 @@ def _ask_yes_no(prompt: str) -> bool:
         return False
 
 
+def _match_legal_choice(
+    options: Sequence[tuple[str, str]], target: str, *, require_nonempty_value: bool = False
+) -> tuple[str, str] | None:
+    """Match a profile legal/EEO value against visible labels only (never raw value attributes)."""
+    wanted = target.replace("\u2019", "'").strip().lower()
+    if not wanted:
+        return None
+    candidates = [
+        (value, text)
+        for value, text in options
+        if text.strip() and (not require_nonempty_value or value.strip())
+    ]
+    for value, text in candidates:
+        norm = text.replace("\u2019", "'").strip().lower()
+        if norm == wanted and not _PLACEHOLDER_OPTION_RE.match(norm):
+            return value, text
+    if wanted in ("yes", "no"):
+        prefix = re.compile(rf"^{re.escape(wanted)}\s*[,:;\-\u2013\u2014(\[]", re.IGNORECASE)
+        matches = [
+            (value, text)
+            for value, text in candidates
+            if prefix.match(text.replace("\u2019", "'").strip())
+            and not _PLACEHOLDER_OPTION_RE.match(text.replace("\u2019", "'").strip())
+        ]
+        return matches[0] if len(matches) == 1 else None
+    whole = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)", re.IGNORECASE)
+    wanted_negative = bool(_LEGAL_NEGATION_RE.search(wanted))
+    partial = [
+        (value, text)
+        for value, text in candidates
+        if whole.search(text.replace("\u2019", "'"))
+        and (wanted_negative or not _LEGAL_NEGATION_RE.search(text.replace("\u2019", "'")))
+    ]
+    return partial[0] if len(partial) == 1 else None
+
+
+def _preselected_field_value(field_: FormField) -> str:
+    if field_.type == "checkbox":
+        return (field_.label or field_.value or "checked") if field_.checked else ""
+    if field_.tag == "select":
+        if not field_.value.strip():
+            return ""
+        selected_text = next((text for val, text in field_.options if val == field_.value), field_.value)
+        if _SELECT_PROMPT_RE.match(selected_text.strip()):
+            return ""
+        return selected_text
+    return field_.value.strip()
+
+
+def _manual_item(label: str, note: str, required: bool, preselected: str = "") -> ManualItem:
+    if preselected:
+        return ManualItem(label, f"portal preselected {preselected!r} - {note}", True)
+    return ManualItem(label, note, required)
+
+
 class UOttawaCoopApplier:
     def __init__(
         self,
@@ -302,7 +438,7 @@ class UOttawaCoopApplier:
         self.answerer = answerer
         self.confirm = confirm or _ask_yes_no
         self.cv_maker = cv_maker
-        self.approver = approver  # replaces the terminal prompt (phone / auto policy)
+        self.approver = approver  # replaces the terminal prompt (phone)
         self.fit_checker = fit_checker
         self.throttle = Throttle(settings.min_delay, settings.max_delay)
         self.rate_limiter = RateLimiter(settings.seconds_between_applications)
@@ -460,6 +596,13 @@ class UOttawaCoopApplier:
 
     def _fields(self, page: Page) -> list[FormField]:
         raw = page.evaluate(ENUMERATE_FIELDS_JS, self.selectors.application_form)
+        self._field_contexts = {
+            int(r["idx"]): (
+                tuple(str(t) for t in r.get("structural_contexts", []) if str(t).strip()),
+                tuple(str(t) for t in r.get("sibling_contexts", []) if str(t).strip()),
+            )
+            for r in raw
+        }
         return [FormField.from_dom(r) for r in raw]
 
     def _has_form(self, page: Page) -> bool:
@@ -602,12 +745,109 @@ class UOttawaCoopApplier:
             locator.press_sequentially(value, delay=15)
         return locator.input_value() == value
 
+    def _fill_legal_field(self, page: Page, field_: FormField, result: ApplicationResult) -> None:
+        """Legal and EEO answers come only from explicit profile.json values, never from the model."""
+        name = field_.display_name
+        locator = page.locator(f'[data-coop-idx="{field_.idx}"]')
+        preselected = _preselected_field_value(field_)
+        explicit = profile_attestation_value(name, self.profile)
+        note = ""
+        entered = explicit or ""
+        if explicit is None:
+            note = LEGAL_NOTE
+        elif field_.tag == "select":
+            match = _match_legal_choice(field_.options, explicit, require_nonempty_value=True)
+            if match is None:
+                note = f"no option matching profile value {explicit!r}"
+            else:
+                locator.select_option(value=match[0])
+                entered = match[1]
+        elif field_.type == "checkbox":
+            if _match_legal_choice([("", field_.label)], explicit) is None:
+                note = "legal/self-identification checkbox - confirm yourself"
+            else:
+                locator.check()
+                entered = field_.label
+        elif field_.type not in _FREE_TEXT_TYPES:
+            note = "profile value does not fit this field - fill yourself"
+        else:
+            try:
+                filled = locator.is_editable() and self._type_into(locator, explicit)
+            except PlaywrightError:
+                filled = False
+            if not filled:
+                note = "profile value does not fit this field - fill yourself"
+        if note:
+            result.manual.append(_manual_item(name, note, field_.required, preselected))
+            return
+        print(f"    [profile] {name[:70]}")
+        result.answers[name] = result.entered_values[name] = entered
+        self.throttle.pause()
+
     def _execute(self, page: Page, plan: FieldPlan, job: JobContext, result: ApplicationResult) -> None:
         field_ = plan.field
         name = field_.display_name
         locator = page.locator(f'[data-coop-idx="{field_.idx}"]')
 
-        if plan.action in (FieldAction.SKIP, FieldAction.CHOICE):
+        if plan.action is FieldAction.CHOICE:
+            return
+        # Before SKIP: a preselected legal answer is the portal's default, not the profile's.
+        if field_.type != "file":
+            if is_legal_or_eeo_question(name):
+                self._fill_legal_field(page, field_, result)
+                return
+            structural, sibling = getattr(self, "_field_contexts", {}).get(field_.idx, ((), ()))
+            # Keep standard profile inputs (empty or prefilled, e.g. Last Name) working under an EEO banner.
+            is_profile_field = plan.action is FieldAction.PROFILE or (
+                plan.action is FieldAction.SKIP
+                and field_.type in _FREE_TEXT_TYPES
+                and bool(field_.value.strip())
+                and plan_field(replace(field_, value=""), self.profile, self.documents).action
+                is FieldAction.PROFILE
+            )
+            contexts = list(structural) if is_profile_field else [*structural, *sibling]
+            if not is_profile_field and field_.group_label and field_.group_label not in contexts:
+                contexts.insert(0, field_.group_label)
+            legal_ctx = next(
+                (
+                    c
+                    for c in contexts
+                    if is_legal_or_eeo_question(c) or is_legal_or_eeo_question(f"{c} {name}")
+                ),
+                "",
+            )
+            if legal_ctx:
+                result.manual.append(
+                    _manual_item(legal_ctx, LEGAL_NOTE, field_.required, _preselected_field_value(field_))
+                )
+                return
+            select_options = " ".join(text for _, text in field_.options)
+            if select_options and is_legal_or_eeo_question(" ".join([*contexts, name, select_options])):
+                result.manual.append(
+                    _manual_item(name, LEGAL_NOTE, field_.required, _preselected_field_value(field_))
+                )
+                return
+            bare_choice_checkbox = field_.type == "checkbox" and field_.label.strip().lower() in (
+                "yes",
+                "no",
+                "oui",
+                "non",
+            )
+            if (not field_.label.strip() or bare_choice_checkbox) and plan.action not in (
+                FieldAction.PROFILE,
+                FieldAction.SELECT,
+                FieldAction.UPLOAD,
+            ):
+                result.manual.append(
+                    _manual_item(
+                        field_.group_label or name,
+                        "question label not detected - fill yourself",
+                        field_.required,
+                        _preselected_field_value(field_),
+                    )
+                )
+                return
+        if plan.action is FieldAction.SKIP:
             return
         if plan.action is FieldAction.MANUAL:
             result.manual.append(ManualItem(name, plan.note, field_.required))
@@ -637,6 +877,37 @@ class UOttawaCoopApplier:
     def _answer_radio(
         self, page: Page, group: RadioGroup, job: JobContext, result: ApplicationResult
     ) -> None:
+        option_labels = [o.label for o in group.options if o.label]
+        option_label_set = {lbl.strip().lower() for lbl in option_labels}
+        preselected = next((o.label or o.value for o in group.options if o.checked), "")
+        contexts: list[str] = []
+        ctx_map = getattr(self, "_field_contexts", {})
+        for opt in group.options:
+            structural, sibling = ctx_map.get(opt.idx, ((), ()))
+            for ctx in (*structural, *sibling):
+                if ctx not in contexts:
+                    contexts.append(ctx)
+        question = group.question.strip()
+        if not question or question == group.name or question.lower() in option_label_set:
+            result.manual.append(
+                _manual_item(
+                    group.question,
+                    "question label not detected - choose yourself",
+                    group.required,
+                    preselected,
+                )
+            )
+            return
+        if is_legal_or_eeo_question(group.question):
+            self._answer_legal_radio(page, group, result)
+            return
+        legal_ctx = next((c for c in contexts if is_legal_or_eeo_question(c)), "")
+        if legal_ctx:
+            result.manual.append(_manual_item(legal_ctx, LEGAL_NOTE, group.required, preselected))
+            return
+        if is_legal_or_eeo_question(" ".join([group.question, *option_labels])):
+            result.manual.append(_manual_item(group.question, LEGAL_NOTE, group.required, preselected))
+            return
         if group.answered:
             return
         options = [o.label or o.value for o in group.options]
@@ -647,6 +918,24 @@ class UOttawaCoopApplier:
             return
         page.locator(f'[data-coop-idx="{group.options[choice].idx}"]').check()
         result.answers[group.question] = options[choice]
+        self.throttle.pause()
+
+    def _answer_legal_radio(self, page: Page, group: RadioGroup, result: ApplicationResult) -> None:
+        preselected = next((o.label or o.value for o in group.options if o.checked), "")
+        explicit = profile_attestation_value(group.question, self.profile)
+        if explicit is None:
+            result.manual.append(_manual_item(group.question, LEGAL_NOTE, group.required, preselected))
+            return
+        options = [(o.value, o.label) for o in group.options]
+        match = _match_legal_choice(options, explicit)
+        if match is None:
+            note = f"no option matching profile value {explicit!r}"
+            result.manual.append(_manual_item(group.question, note, group.required, preselected))
+            return
+        # Index the whole pair: radios without a value attribute all report "on".
+        page.locator(f'[data-coop-idx="{group.options[options.index(match)].idx}"]').check()
+        print(f"    [profile] {group.question[:70]}")
+        result.answers[group.question] = result.entered_values[group.question] = match[1]
         self.throttle.pause()
 
     def _documents_for(self, result: ApplicationResult) -> DocumentPrefs:
@@ -705,7 +994,7 @@ class UOttawaCoopApplier:
             return ""
         return f"{base}.png"
 
-    def _confirm_submit(self, result: ApplicationResult, auto_confirm: bool) -> Approval:
+    def _confirm_submit(self, result: ApplicationResult) -> Approval:
         print(f"\n  Ready to submit: {result.title} @ {result.company} (deadline {result.deadline or 'n/a'})")
         for label, answer in result.answers.items():
             print(f"    Q: {label[:90]}\n    A: {answer[:300]}{'...' if len(answer) > 300 else ''}")
@@ -713,9 +1002,14 @@ class UOttawaCoopApplier:
             flag = "REQUIRED" if item.required else "optional"
             print(f"    [needs you, {flag}] {item.label[:80]} - {item.note}")
         if self.approver is not None:
-            return self.approver(result)
-        if auto_confirm and not any(item.required for item in result.manual):
-            return Approval(True, "terminal --yes", now_iso())
+            from adapters.coop_approval import AUTO_SUBMIT_DISABLED, TelegramApprover
+
+            decision = self.approver(result)
+            if decision.approved and not isinstance(self.approver, TelegramApprover):
+                return Approval(
+                    False, decision.by or "auto", now_iso(), AUTO_SUBMIT_DISABLED, needs_review=True
+                )
+            return decision
         if result.manual:
             print("  Fix the fields above in the browser window before confirming.")
         return Approval(self.confirm("  Submit this application? [y/N]: "), "terminal", now_iso())
@@ -723,6 +1017,7 @@ class UOttawaCoopApplier:
     def apply(
         self, page: Page, posting: Posting, result: ApplicationResult, *, dry_run: bool, auto_confirm: bool
     ) -> ApplicationResult:
+        """Fill the form, then ask before Submit. auto_confirm is accepted but never skips that question."""
         if re.search(self.selectors.already_applied_regex, page.inner_text("body"), re.IGNORECASE):
             result.status = ApplicationStatus.ALREADY_APPLIED
             return result
@@ -784,11 +1079,7 @@ class UOttawaCoopApplier:
             return result
 
         result.screenshot = self._screenshot(form_page, posting, "pre-submit")
-        result.approval = (
-            self.workday.request_approval(result)  # never --yes or the auto policy
-            if external
-            else self._confirm_submit(result, auto_confirm)
-        )
+        result.approval = self.workday.request_approval(result) if external else self._confirm_submit(result)
         if not result.approval.approved:
             review = result.approval.needs_review
             result.status = ApplicationStatus.SKIPPED_NEEDS_REVIEW if review else ApplicationStatus.DECLINED

@@ -22,9 +22,11 @@ def approver(fake: FakeTelegram, minutes: float = 30) -> TelegramApprover:
     return TelegramApprover(notifier, minutes, clock=lambda: next(ticks))
 
 
-def test_auto_approves_only_a_clean_scored_form():
-    assert auto_approve(result()).approved
-    assert auto_approve(result()).by == "auto"
+def test_auto_never_approves_even_a_clean_scored_form():
+    decision = auto_approve(result())
+    assert not decision.approved and decision.needs_review
+    assert decision.by == "auto" and decision.at
+    assert "automatic submission is disabled" in decision.reason
 
 
 def test_auto_refuses_anything_uncertain_with_reasons():

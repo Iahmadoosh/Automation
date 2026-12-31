@@ -17,7 +17,7 @@ import pytest
 from playwright.sync_api import Browser, Route, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 
-from adapters.coop_approval import TelegramApprover
+from adapters.coop_approval import TelegramApprover, auto_approve
 from adapters.coop_selectors import CoopSelectors
 from adapters.uottawa_coop import ApplicationResult, ApplicationStatus, UOttawaCoopApplier
 from core.config import CoopSettings
@@ -380,6 +380,7 @@ def test_missing_required_answer_is_never_offered_for_approval(
         ("index", "terminal-no", ApplicationStatus.DECLINED, "terminal"),
         ("index", "phone-skip", ApplicationStatus.DECLINED, f"telegram:user{CHAT}"),
         ("index", "phone-timeout", ApplicationStatus.DECLINED, "timeout"),
+        ("index", "auto-policy", ApplicationStatus.SKIPPED_NEEDS_REVIEW, "auto"),
         ("workday", "dry-run", ApplicationStatus.DRY_RUN, None),
         ("workday", "terminal-no", ApplicationStatus.SKIPPED_BY_USER, "terminal"),
         ("workday", "phone-skip", ApplicationStatus.SKIPPED_BY_USER, f"telegram:user{CHAT}"),
@@ -396,6 +397,8 @@ def test_nothing_is_submitted_without_approval(
         offline.bot.confirm = lambda prompt: bool(prompts.append(prompt))
     elif refusal.startswith("phone"):
         offline.use_phone("skip" if refusal == "phone-skip" else None)
+    elif refusal == "auto-policy":
+        offline.bot.approver = auto_approve
 
     [result] = offline.run(dry_run=refusal == "dry-run")
 
