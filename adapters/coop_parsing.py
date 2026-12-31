@@ -126,17 +126,97 @@ _BOARD_PARENT_SEGMENTS = frozenset({"job-board", "jobboard", "boards"})
 _CAREER_HOST_PREFIXES = ("careers.", "jobs.", "boards.", "apply.")
 _WINTER_2027_TITLE = re.compile(r"\bwinter\s+2027\b", re.IGNORECASE)
 WINTER_2027_REASON = "Winter 2027 posting: outside the Summer 2027, Fall 2027 and Winter 2028 terms"
-_DOCTORAL_ENROLMENT = re.compile(
-    r"\b(?:"
-    r"(?:currently\s+)?(?:enrol{1,2}(?:ed|ment)|pursuing|studying)\s+"
-    r"(?:in\s+)?(?:(?:a|an)\s+)?"
-    r"(?:(?:full-?time|accredited)\s+)?"
-    r"(?:ph\.?\s*d\.?|doctorate|doctoral)(?:\s+degree)?(?:\s+program)?"
-    r"|must\s+be\s+(?:a\s+)?(?:current\s+)?(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)"
-    r")\b",
+# Fragments that name one posting ("job-123", "/job/123", "12345"), unlike "top" or "job-openings".
+_JOB_FRAGMENT = re.compile(
+    r"^[!/]*\d+$"
+    r"|(?:^|[!/?&_-])(?:job|posting|position|role|opening|career|vacancy|req(?:uisition)?|(?:gh_)?jid)s?"
+    r"(?:[-_]?id)?(?:\d|[-_/=:]+"
+    r"(?!(?:(?:list|board|search|opening|posting|result|alert|categor|filter|section|opportunit)\w*"
+    r"|(?:not[-_]?found|all|home|index|overview|error)(?![\w-])))\w)",
     re.IGNORECASE,
 )
+# Degree abbreviations stay case-sensitive: "ms", "ma" and "be" are also ordinary words.
+_DOCTORAL = r"\b(?i:ph\s?ds?|doctorates?|doctoral)\b(?![\s-]+(?i:level|topics?)\b)"
+_MASTERS = (
+    r"\b(?:(?i:master(?:'?s\b'?|(?=\s*(?:[/&]|\b(?:degree|program|student)\b"
+    r"|(?:,|\bor\b|\band\b)\s*(?:ph\s?ds?|doctorates?|doctoral)\b)))"
+    r"|(?<=/)master\b|(?:or|and)\s+master\b"
+    r"|masc|msc|meng|mcs"
+    r"|grad(?:uate)?(?=\s*(?:[/,&]|or\b|and\b))|or\s+grad(?:uate)?)\b"
+    r"|MS\b(?!\s+(?:Office|Excel|SQL)\b)|(?<!, )MA\b)"
+)
+_UNDERGRADUATE = (
+    r"\b(?:(?i:bachelor(?:'?s)?|under-?\s?grad(?:uate)?s?|basc|bsc|beng|btech|bcs|bmath)|BSE?|BA|BE(?=/))\b"
+)
+_ANY_DEGREE = rf"(?:{_DOCTORAL}|{_MASTERS}|{_UNDERGRADUATE})"
+_DEGREE_LEVELS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("phd", re.compile(_DOCTORAL)),
+    ("masters", re.compile(_MASTERS)),
+    ("undergraduate", re.compile(_UNDERGRADUATE)),
+)
+_STUDENTS = (
+    rf"(?:[\s.,/&']{{1,4}}(?:{_ANY_DEGREE}|(?i:or|and|degree)\b)){{0,6}}[.']?\s+(?i:students?|candidates?)\b"
+)
+_DEGREE_ENROLMENT = re.compile(
+    r"\b(?i:enrol{1,2}(?:ed|ment)|pursuing|studying|working\s+towards?)[\s,]+"
+    r"(?:(?i:in|for|an?|the|your|either|one|of|or|full[\s-]?time|accredited|graduate|advanced|degree|program)\b"
+    rf"[\s(:,-]*){{0,8}}{_ANY_DEGREE}"
+    rf"|\b(?i:must\s+be\s+(?:an?\s+)?(?:current(?:ly)?\s+)?(?:an?\s+)?){_ANY_DEGREE}{_STUDENTS}"
+)
+# Wording that opens a posting to a level below a doctorate without an enrolment verb.
+_LOWER_DEGREE_INVITE = re.compile(
+    rf"(?:{_MASTERS}|{_UNDERGRADUATE}){_STUDENTS}"
+    r"|\b(?i:undergrad(?:uate)?s)\b"
+    rf"|\b(?i:or\s+(?:an?\s+)?){_UNDERGRADUATE}"
+)
+_LEVEL_FILLER = re.compile(r"\b(?:students?|candidates?|only|level|degree|program|studies|or|and)\b", re.I)
+_OPTIONAL_WORDING = re.compile(
+    r"\b(?:prefer(?:red|ably|ence)?|assets?|plus|bonus|nice[\s-]to[\s-]haves?|optional(?:ly)?"
+    r"|advantage(?:ous)?|desir(?:able|ed)|ideally|beneficial|helpful|welcomed?|encouraged"
+    r"|not\s+(?:\w+\s+)?(?:required|necessary|needed|mandatory))\b",
+    re.IGNORECASE,
+)
+_ALSO_OPEN = re.compile(r"\balso\s+open\s+to\b", re.IGNORECASE)
+_SECTION_HEADING = re.compile(
+    r"^\W*(?:"
+    r"(?:[\w'&/()-]+\s+){0,5}(?:qualifications?|requirements?|criteria|education|eligibility"
+    r"|responsibilities|duties)\s*(?::|\W*$)"
+    r"|(?:preferred|desired|desirable|optional|bonus|assets?|nice[\s-]to[\s-]haves?|required|minimum"
+    r"|must[\s-]haves?)(?:\s+[\w'&/-]+){0,3}\s*(?::|\W*$)"
+    r"|[^:]{1,60}:\W*$)",
+    re.IGNORECASE,
+)
+_COLLEAGUES = (
+    r"(?:researchers|scientists|engineers|colleagues|mentors|teammates|team\s+members|peers"
+    r"|professors|faculty|staff|co-?workers)"
+)
+_WHO_ARE = r"(?:\s+(?:who|that|are|currently|actively|also)){0,4}\s*$"
+# Text right before an enrolment phrase showing it is not a requirement on the candidate.
+_NOT_CANDIDATE_PREFIX = re.compile(
+    rf"\b{_COLLEAGUES}{_WHO_ARE}"
+    r"|\b(?:(?:work\w*|collaborat\w+|partner\w*|interact\w*|engag\w+|learn\w*)\s+(?:\w+\s+){0,2}"
+    r"(?:with|alongside|from)|alongside|mentor(?:s|ing)?|supervis\w+|support(?:s|ing)?|assist(?:s|ing)?"
+    r"|help(?:s|ing)?|teach\w*|tutor\w*|includ\w+|compris\w+|consist\w*)\b"
+    rf"(?:[^.;\n]{{0,120}}\b(?:students|candidates|interns|people|team|group|those|{_COLLEAGUES}){_WHO_ARE}"
+    r"|(?:\s+\w+)?\s*$)"
+    r"|\b(?:not|no|never|without|if|whether|unless|cannot)\b|n't\b"
+    r"|\b(?:interest\w*\s+in|consider(?:ing)?|plan\w*\s+(?:on|to)|before|after|prepar\w+\s+(?:for|to))\s*$",
+    re.IGNORECASE,
+)
+_TITLE_ABOUT_DEGREE = re.compile(
+    r"\b(?:recruit\w*|admissions?|coordinator|administrat\w+|outreach)\b"
+    r"|\b(?:to|with|alongside|supporting|assisting)\s+(?:(?:the|our|a|an)\s+)?(?:ph\s?ds?|doctorates?|doctoral)\b"
+    r"|\b(?:ph\s?ds?|doctorates?|doctoral)\s+(?:student\s+(?:support|services|affairs|office|advisor|assistant)"
+    r"|program\b|thesis|theses|dissertation|lab(?:oratory)?|research\s+project|project\b"
+    r"|support|services|office|department|group|team|faculty)\b",
+    re.IGNORECASE,
+)
+_DOTTED_DEGREE = re.compile(r"\b(ph|b|m)\.\s?(?=(?:ds?|sc?|a|eng|a\.?sc)\b)", re.IGNORECASE)
+_CLAUSE_BREAK = re.compile(
+    r"\n+|;\s*|[!?]\s+|\.\s+(?!(?i:students?|candidates?|degree|program)\b)(?=[\W\d]*[A-Z])"
+)
 DOCTORAL_ELIGIBILITY_REASON = "requires doctoral enrolment"
+GRADUATE_ELIGIBILITY_REASON = "requires graduate enrolment"
 
 
 def is_winter_2027_title(title: str) -> bool:
@@ -144,9 +224,79 @@ def is_winter_2027_title(title: str) -> bool:
     return bool(_WINTER_2027_TITLE.search(title or ""))
 
 
+def _normalize_degrees(text: str) -> str:
+    return _DOTTED_DEGREE.sub(r"\1", (text or "").replace("\u2019", "'"))
+
+
+def _degree_levels(text: str) -> set[str]:
+    return {level for level, pattern in _DEGREE_LEVELS if pattern.search(text)}
+
+
+def _enrolment_levels(text: str) -> set[str]:
+    """Education levels a posting's text accepts; optional, negated and colleague mentions are ignored."""
+    levels: set[str] = set()
+    optional_section = False
+    for clause in _CLAUSE_BREAK.split(_normalize_degrees(text)):
+        heading = _SECTION_HEADING.match(clause)
+        if heading:
+            optional_section = bool(_OPTIONAL_WORDING.search(heading.group()))
+        for match in _LOWER_DEGREE_INVITE.finditer(clause):
+            if not _NOT_CANDIDATE_PREFIX.search(clause[: match.start()]):
+                levels |= _degree_levels(match.group()) - {"phd"}
+        if any(
+            not _NOT_CANDIDATE_PREFIX.search(clause[: match.start()])
+            for match in _DEGREE_ENROLMENT.finditer(clause)
+        ):
+            found = _degree_levels(clause)
+            optional = optional_section or _OPTIONAL_WORDING.search(clause)
+            if optional:
+                levels |= found & {"undergraduate"}
+            elif _ALSO_OPEN.search(clause):
+                levels |= found - {"phd"}
+            else:
+                levels |= found
+    return levels
+
+
+def _title_levels(title: str) -> set[str]:
+    title = _normalize_degrees(title)
+    levels = _degree_levels(title)
+    if _OPTIONAL_WORDING.search(title) or _TITLE_ABOUT_DEGREE.search(title):
+        levels.discard("phd")
+    return levels
+
+
+def _level_field_levels(level: str) -> set[str]:
+    """Levels named by the posting's level field; a PhD counts only when nothing but degrees is listed."""
+    level = _normalize_degrees(level)
+    levels = _degree_levels(level)
+    if re.search(r"\w", _LEVEL_FILLER.sub("", re.sub(_ANY_DEGREE, "", level))):
+        levels.discard("phd")
+    return levels
+
+
 def requires_doctoral_enrolment(text: str) -> bool:
     """True when posting text requires current enrolment in a doctorate or PhD program."""
-    return bool(_DOCTORAL_ENROLMENT.search(text or ""))
+    return _enrolment_levels(text) == {"phd"}
+
+
+def eligibility_skip_reason(
+    title: str, description: str, education_level: str, level: str = ""
+) -> str | None:
+    """Reason a student at education_level cannot apply; None when eligible or the wording is ambiguous."""
+    normalized_level = (education_level or "").strip().lower()
+    if normalized_level == "phd":
+        return None
+    accepted = (
+        _title_levels(title)
+        | _level_field_levels(level)
+        | _enrolment_levels(f"{level or ''}\n{description or ''}")
+    )
+    if "phd" not in accepted or "undergraduate" in accepted:
+        return None
+    if "masters" not in accepted:
+        return DOCTORAL_ELIGIBILITY_REASON
+    return GRADUATE_ELIGIBILITY_REASON if normalized_level == "undergraduate" else None
 
 
 def _normalize_host(netloc: str) -> str:
@@ -154,18 +304,24 @@ def _normalize_host(netloc: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+def _page_identity(url: str) -> tuple[str, str, str]:
+    """Host, path and query of a URL, ignoring scheme, "www." and fragment."""
+    parts = urlsplit(canonical_href(url))
+    return _normalize_host(parts.netloc), parts.path or "/", parts.query
+
+
 def is_job_board_root_redirect(requested_url: str, final_url: str) -> bool:
     """True when opening a posting URL redirected to a company's job-board root."""
     if not requested_url or not final_url:
         return False
-    if canonical_href(requested_url) == canonical_href(final_url):
+    if _page_identity(requested_url) == _page_identity(final_url):
         return False
     req = urlsplit(requested_url)
     fin = urlsplit(final_url)
     if fin.scheme.lower() not in ("http", "https"):
         return False
     fin_query_keys = {k.lower() for k, _ in parse_qsl(fin.query, keep_blank_values=True)}
-    if fin_query_keys & _JOB_ID_QUERY_KEYS:
+    if fin_query_keys & _JOB_ID_QUERY_KEYS or _JOB_FRAGMENT.search(fin.fragment):
         return False
 
     fin_segments = [seg.lower() for seg in fin.path.split("/") if seg]

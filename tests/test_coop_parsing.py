@@ -4,12 +4,15 @@ from pathlib import Path
 import pytest
 
 from adapters.coop_parsing import (
+    DOCTORAL_ELIGIBILITY_REASON,
+    GRADUATE_ELIGIBILITY_REASON,
     DocumentPrefs,
     FieldAction,
     FormField,
     Posting,
     canonical_href,
     closed_posting_reason,
+    eligibility_skip_reason,
     enforce_limits,
     group_by_location,
     group_radios,
@@ -321,6 +324,199 @@ def test_requires_doctoral_enrolment():
     )
     assert not requires_doctoral_enrolment("Work alongside fellow doctoral candidates on research projects.")
     assert not requires_doctoral_enrolment("PhD preferred; strong Python skills required.")
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Enrolled in a PhD, Master's, or Bachelor's program",
+        "Enrolled in a Bachelor's, Master's or PhD program",
+        "Currently pursuing a PhD, MSc, or BSc in Computer Science.",
+        "Currently pursuing a Ph.D., M.S., or B.S. in Computer Science.",
+        "Pursuing a PhD or B.Eng. degree",
+        "Pursuing a PhD/MA/BA degree",
+        "Enrolled in a PhD or undergraduate program",
+        "Enrolled in a PhD, Master\u2019s, or Bachelor\u2019s program",
+        "Enrolled in a PhD program. Undergraduate students may also apply.",
+        "Currently enrolled in a PhD program;\nor a Bachelor's program.",
+        "Pursuing a PhD is a plus",
+        "Pursuing a PhD is a strong plus.",
+        "Preferably pursuing a PhD.",
+        "Pursuing a Ph.D. is considered an asset.",
+        "Nice to have: enrolled in a PhD program",
+        "Currently pursuing a Bachelor's degree. Preferred: pursuing a PhD",
+        "Preferred Qualifications:\n- Strong communication skills\n- Currently pursuing a PhD in CS",
+        "Nice to have\nPublications\nEnrolled in a doctoral program",
+        "Preferred qualifications: Strong Python. Pursuing a PhD.",
+        "You do not need to be enrolled in a PhD program.",
+        "Great for students interested in pursuing a PhD.",
+        "Work with researchers pursuing PhD topics",
+        "Collaborate with students who are currently pursuing a PhD.",
+        "Our mentors are pursuing doctoral degrees.",
+        "You will be pursuing PhD-level research problems.",
+        "Our team was founded by two PhD graduates.",
+        "PhD in Computer Science or equivalent experience.",
+        "Bachelor's degree in progress. Also open to those pursuing a PhD.",
+        "",
+    ],
+)
+@pytest.mark.parametrize("education_level", ["undergraduate", "masters", "phd"])
+def test_eligibility_keeps_open_optional_and_ambiguous_postings(description: str, education_level: str):
+    assert eligibility_skip_reason("Research Intern", description, education_level) is None
+    assert not requires_doctoral_enrolment(description)
+
+
+@pytest.mark.parametrize(
+    "title,description,level",
+    [
+        ("Applied Scientist Intern, PhD (Summer 2027)", "", ""),
+        ("Research Intern - PhD", "", ""),
+        ("ML Intern (Ph.D.)", "", ""),
+        ("Doctoral Intern", "", ""),
+        ("Research Intern (PhD Candidate)", "", ""),
+        ("PhD Candidate Intern", "", ""),
+        ("Research Intern - PhD Students", "", ""),
+        ("Internship for PhD Students", "", ""),
+        ("PhD Researcher Intern", "", ""),
+        ("Research Intern, PhD - Boston, MA", "", ""),
+        ("Research Intern - PhD", "Mentor undergraduate students. Bachelor's degree in CS required.", ""),
+        ("Research Intern", "Must be currently enrolled in a Ph.D. program in CS.", ""),
+        ("Research Intern", "MUST BE ENROLLED IN A PHD PROGRAM.", ""),
+        ("Research Intern", "Currently enrolled in, or pursuing, a full time Ph. D. program.", ""),
+        ("Research Intern", "Must be a current PhD student.", ""),
+        ("Research Intern", "Must be a Ph.D. Candidate in Computer Science.", ""),
+        ("Research Intern", "Must be pursuing a Ph.D. Python is a plus.", ""),
+        ("Research Intern", "Experience working with Python, currently enrolled in a PhD program.", ""),
+        (
+            "Research Intern",
+            "Preferred Qualifications:\nPublications\nMinimum Qualifications:\nPursuing a PhD in CS",
+            "",
+        ),
+        ("Research Intern", "Build models.", "PhD"),
+        ("Research Intern", "Build models.", "Currently enrolled in a doctoral program"),
+    ],
+)
+def test_eligibility_doctoral_only(title: str, description: str, level: str):
+    for education_level in ("undergraduate", "masters"):
+        assert (
+            eligibility_skip_reason(title, description, education_level, level) == DOCTORAL_ELIGIBILITY_REASON
+        )
+    assert eligibility_skip_reason(title, description, "phd", level) is None
+
+
+@pytest.mark.parametrize(
+    "title,description,level",
+    [
+        ("Research Intern", "Enrolled in a PhD or Master's program", ""),
+        ("Research Intern", "Pursuing a Master's or PhD degree", ""),
+        ("Research Intern", "Pursuing an M.Sc. or Ph.D. in Computer Science.", ""),
+        ("Research Intern", "Currently pursuing a graduate degree (MS/PhD)", ""),
+        ("Research Intern", "Must be a Master's or PhD student.", ""),
+        ("Research Intern", "Enrolled in a PhD program. Master's students may also apply.", ""),
+        ("Applied Scientist Intern, MS/PhD", "", ""),
+        ("Research Intern (Master's/PhD)", "", ""),
+        ("Research Intern (M.S./Ph.D.)", "", ""),
+        ("Research Intern, Master/PhD", "", ""),
+        ("Research Intern (Master or PhD)", "", ""),
+        ("Intern (Master, PhD)", "", ""),
+        ("Grad/PhD Intern", "", ""),
+        ("Research Intern", "Currently enrolled in a Master or PhD program.", ""),
+        ("Research Intern", "Must be pursuing a PhD. Also open to those pursuing a Master's degree.", ""),
+        ("MS/PhD Students Research Intern", "", ""),
+        ("Research Intern - PhD", "Currently enrolled in a Master's or PhD program.", ""),
+        ("Research Intern", "Build models.", "Master's, PhD"),
+    ],
+)
+def test_eligibility_graduate_only(title: str, description: str, level: str):
+    assert (
+        eligibility_skip_reason(title, description, "undergraduate", level)
+        == GRADUATE_ELIGIBILITY_REASON
+        == "requires graduate enrolment"
+    )
+    assert eligibility_skip_reason(title, description, "masters", level) is None
+    assert eligibility_skip_reason(title, description, "phd", level) is None
+    assert not requires_doctoral_enrolment(description)
+
+
+@pytest.mark.parametrize(
+    "title,description,level",
+    [
+        ("ML Intern, BS/MS/PhD", "", ""),
+        ("ML Intern, B.S./M.S./Ph.D.", "", ""),
+        ("ML Intern (BSc/MSc/PhD)", "", ""),
+        ("ML Intern (Bachelor's/Master's/PhD)", "", ""),
+        ("ML Intern - Undergrad/MS/PhD", "", ""),
+        ("ML Intern (PhD preferred)", "", ""),
+        ("PhD Recruiting Intern", "", ""),
+        ("Assistant to PhD Researchers", "", ""),
+        ("Research Assistant (with PhD students)", "", ""),
+        ("PhD Student Support Services Intern", "", ""),
+        ("PhD Program Assistant", "", ""),
+        ("PhD Thesis Data Annotation Intern", "", ""),
+        ("Lab Assistant - Doctoral Research Project", "", ""),
+        ("Software Developer - PhD Lab", "", ""),
+        ("ML Intern, PhD", "Enrolled in a Bachelor's, Master's or PhD program.", ""),
+        ("ML Intern", "Enrolled in a PhD program.", "Undergraduate, Doctoral"),
+        ("ML Intern", "Build models.", "3rd year, 4th year, PhD"),
+    ],
+)
+def test_eligibility_keeps_mixed_titles_and_levels(title: str, description: str, level: str):
+    for education_level in ("undergraduate", "masters", "phd"):
+        assert eligibility_skip_reason(title, description, education_level, level) is None
+
+
+def test_eligibility_normalizes_education_level_case():
+    assert eligibility_skip_reason("Applied Scientist Intern, PhD", "", "PHD") is None
+    assert (
+        eligibility_skip_reason("Applied Scientist Intern, MS/PhD", "", "  Undergraduate ")
+        == GRADUATE_ELIGIBILITY_REASON
+    )
+
+
+@pytest.mark.parametrize(
+    "requested,final",
+    [
+        ("https://index.test/job/61", "https://acme.com/careers#job-123"),
+        ("https://index.test/job/61", "https://acme.com/careers#/job/123"),
+        ("https://index.test/job/61", "https://acme.com/jobs#posting-45"),
+        ("https://index.test/job/61", "https://acme.com/jobs#12345"),
+        ("https://index.test/job/61", "https://acme.com/jobs#jobId=12345"),
+        ("https://index.test/job/61", "https://acme.com/careers#/jobs/software-engineer-intern"),
+        ("https://index.test/job/61", "https://acme.com/careers#/job/all-source-analyst"),
+        ("https://index.test/job/61", "https://acme.com/careers#job/index-analyst"),
+        ("https://index.test/job/61", "https://acme.com/careers#job-home-care-aide"),
+        ("https://index.test/job/61", "https://acme.com/careers#/jobs/error-analysis-engineer"),
+        ("https://index.test/job/61", "https://careers.acme.com/#/job/123"),
+        ("http://acme.com/careers", "https://acme.com/careers"),
+        ("http://acme.com/careers?team=ml", "https://acme.com/careers?team=ml"),
+        ("https://acme.com/careers", "https://www.acme.com/careers"),
+        ("https://www.acme.com/jobs", "https://acme.com/jobs"),
+        ("http://acme.com/careers", "https://www.acme.com/careers/"),
+        ("http://careers.acme.com", "https://careers.acme.com/"),
+    ],
+)
+def test_job_fragments_and_scheme_or_www_redirects_are_not_closed(requested: str, final: str):
+    assert not is_job_board_root_redirect(requested, final)
+    assert closed_posting_reason(requested, final, "Build Python tools.") is None
+
+
+@pytest.mark.parametrize(
+    "requested,final",
+    [
+        ("https://acme.com/jobs/123", "https://acme.com/jobs#"),
+        ("https://acme.com/jobs/123", "https://acme.com/jobs#top"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#main"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#content"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#job-openings"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#career-opportunities"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#job-not-found"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#/jobs/all"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#/jobs"),
+        ("http://acme.com/jobs/123", "https://www.acme.com/jobs"),
+    ],
+)
+def test_board_root_redirect_with_generic_fragment_is_closed(requested: str, final: str):
+    assert closed_posting_reason(requested, final, "") == f"redirected to job board ({final})"
 
 
 def test_closed_posting_reason_and_board_root_redirect():
