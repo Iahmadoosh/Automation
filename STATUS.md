@@ -1,0 +1,42 @@
+# Integration Status (`integration/v1`)
+
+Base branch: `origin/fix/apply-detection-eligibility` (`0f1bd7f`)
+Integration branch: `integration/v1` (never push to or merge into `main`)
+
+## Baseline Verification (`0f1bd7f`)
+- `.venv\Scripts\pytest.exe -rs`: **226 passed, 0 skipped** (exit 0; Playwright browser tests ran)
+- `.venv\Scripts\ruff.exe check .`: **All checks passed** (exit 0)
+- `.venv\Scripts\ruff.exe format --check .`: **45 files already formatted** (exit 0)
+
+## Tasks & Branches
+
+### Milestone 1: Fix the application flow
+| Task | Scope | Owned Files | Status | Branch / Commit | Verification |
+| --- | --- | --- | --- | --- | --- |
+| M1-A | Items 1-4: Nested button/link selectors (apply/next/submit), employer SSO -> `needs_you` (real IndEX SSO still raises), fixed-rule sign-in detection incl. email-only, prioritized 50-element cap | `adapters/coop_selectors.py`, `adapters/uottawa_coop.py`, `adapters/apply_fallback.py`, `tests/test_apply_fallback.py`, `tests/test_coop_flow.py` | Pending launch | — | — |
+| M1-B1 | Items 5-6 (pure parsing): Doctoral/graduate eligibility gate (titles, optional/multi-degree, PhD/Master's vs undergrad, ambiguous=keep) & closed-posting redirect fixes (fragments, http->https, www-only) | `adapters/coop_parsing.py`, `tests/test_coop_parsing.py` | Pending launch | — | — |
+| M1-B2 | Items 5-6 (wiring after M1-A merges): Wire title + graduate eligibility gate into `adapters/uottawa_coop.py` + flow tests | `adapters/uottawa_coop.py`, `tests/test_coop_flow.py` | Blocked on M1-A & M1-B1 | — | — |
+| M1-C | Item 7: Fit scoring — preserve Qualifications/Requirements when truncating to 3,500 chars; systems/distributed systems/compilers/ML infra = CS (analog/circuit/PCB/mechanical stay non-CS); include education_level in student profile block; keep threshold & temperature | `engine/fit.py`, `tests/test_fit.py` | Pending launch | — | — |
+
+### Milestone 2: Workday (`feat/workday-prefill`)
+| Task | Scope | Status | Branch / Commit | Verification |
+| --- | --- | --- | --- | --- |
+| M2 | Bring `feat/workday-prefill` up to date with `integration/v1`, resolve conflicts keeping both sides, review, merge | Pending (starts after M1 / Stop 1) | — | — |
+
+### Milestone 3: Offline End-to-End Tests
+| Task | Scope | Status | Branch / Commit | Verification |
+| --- | --- | --- | --- | --- |
+| M3 | Local fake pages full E2E suite (nested buttons, new tab, multi-step, sign-in wall, closed, missing required, approval refused/timeout, submit unconfirmed; prove no unapproved submit) | Pending | — | — |
+
+### Milestone 4: Documentation
+| Task | Scope | Status | Branch / Commit | Verification |
+| --- | --- | --- | --- | --- |
+| M4 | Update `README.md` and `ROADMAP.md` (from `docs/roadmap`) to reflect offline-tested vs live-confirmed state | Pending | — | — |
+
+## Decisions
+- **Base commit `0f1bd7f`**: Created `integration/v1` from `origin/fix/apply-detection-eligibility` (`0f1bd7f`) rather than the local unpushed commit `3b872b1` on `fix/apply-detection-eligibility`, per lead instructions; unset upstream tracking on `integration/v1` to avoid pushing to `fix/apply-detection-eligibility`.
+- **Milestone 1 parallelization**: Split Group B into `M1-B1` (pure parsing in `adapters/coop_parsing.py` + `tests/test_coop_parsing.py`, runs in parallel with M1-A and M1-C with zero file overlap) and `M1-B2` (`adapters/uottawa_coop.py` + `tests/test_coop_flow.py` wiring after M1-A merges) to maximize safe parallelism while avoiding conflicts on `adapters/uottawa_coop.py`.
+- **Python toolchain**: Use repository `.venv\Scripts\{python,pytest,ruff}.exe` (Python 3.14.6, pytest 9.1.1, ruff 0.17.1) because system Python 3.12 lacks project dev dependencies.
+
+## Open Problems
+- None yet.
