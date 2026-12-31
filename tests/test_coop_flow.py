@@ -14,10 +14,10 @@ import pytest
 
 import coop
 from adapters.coop_approval import TelegramApprover, auto_approve
-from adapters.coop_selectors import CoopSelectors
+from adapters.coop_selectors import CoopSelectors, load_selectors
 from adapters.uottawa_coop import ApplicationStatus, UOttawaCoopApplier
 from core.config import CoopSettings
-from core.errors import IndexLoginError
+from core.errors import IndexLoginError, SessionExpiredError
 from core.notify import TelegramNotifier
 from engine.fit import FitChecker
 from engine.screening import ScreeningAnswerer
@@ -134,7 +134,10 @@ class Portal:
                 )
                 term_code = (query.get("Term") or [""])[0]
                 if base_ok and term_code in self.cards_by_term:
-                    rendered = "".join(CARD.format(**c) for c in self.cards_by_term[term_code])
+                    rendered = "".join(
+                        CARD.format(**c).replace(f"/job/{c['id']}", c.get("href", f"/job/{c['id']}"))
+                        for c in self.cards_by_term[term_code]
+                    )
                     return html(board(True, cards_html=rendered))
                 return html(board(False))
             want = {"Term": ["w27"], "Faculty": ["eng"], "Program": ["csi"], "hide": ["on"]}
@@ -811,3 +814,423 @@ def test_apply_fallback_clicks_valid_pick_handles_signin_and_saves_elements_on_n
     assert failed.status is ApplicationStatus.NO_APPLY_BUTTON
     assert "TimeoutError" in failed.reason
     assert Path(failed.screenshot).with_suffix(".elements.json").is_file()
+
+
+def _count(page, selector: str, html: str) -> int:
+    page.set_content(f"<html><body>{html}</body></html>")
+    return page.locator(selector).count()
+
+
+def test_apply_next_submit_selectors_match_plain_and_nested_text(portal):
+    bot, _ = portal
+    page, sel = bot.page, CoopSelectors()
+    wrappers = (
+        "<button>{}</button>",
+        "<button>\n  {}\n</button>",
+        "<button><span>{}</span></button>",
+        "<button>\n  <span> {} </span>\n</button>",
+        "<button><svg></svg><span>{}</span></button>",
+        "<button><span><b>{}</b></span></button>",
+    )
+    labels = {
+        sel.apply_button: ("Apply now", "Continue to Application", "Proceed to application"),
+        sel.next_step_button: ("Next", "Continue"),
+        sel.submit_button: ("Submit Application", "Soumettre"),
+    }
+    for selector, texts in labels.items():
+        for text in texts:
+            for wrapper in wrappers:
+                assert _count(page, selector, wrapper.format(text)) == 1, (text, wrapper)
+    for link in ('<a href="/x">Apply</a>', '<a href="/x"><span>Apply now</span></a>'):
+        assert _count(page, sel.apply_button, link) == 1, link
+    for selector, value in (
+        (sel.apply_button, "Apply"),
+        (sel.next_step_button, "Next"),
+        (sel.next_step_button, "Continue"),
+        (sel.submit_button, "Submit"),
+    ):
+        for type_ in ("submit", "button"):
+            assert _count(page, selector, f'<input type="{type_}" value="{value}">') == 1, (type_, value)
+
+
+def test_apply_next_submit_selectors_stay_anchored_at_start_of_text(portal):
+    bot, _ = portal
+    sel = CoopSelectors()
+    rejected = {
+        sel.apply_button: ("Do not", "apply"),
+        sel.next_step_button: ("Back to", "Next"),
+        sel.submit_button: ("Cancel", "Submit"),
+    }
+    for selector, (before, word) in rejected.items():
+        for inner in (
+            f"{before} {word}",
+            f"<span>{before} {word}</span>",
+            f"{before} <span>{word}</span>",
+            f"<span>{before}</span> <span>{word}</span>",
+            f"<div><span>{before}</span> <span>{word}</span></div>",
+        ):
+            assert _count(bot.page, selector, f"<button>{inner}</button>") == 0, inner
+            assert _count(bot.page, selector, f'<a href="/x">{inner}</a>') == 0, inner
+    assert _count(bot.page, sel.next_step_button, "<button><span>Next</span> <span>job</span></button>") == 0
+
+
+NESTED_POSTING = """<html><body><main><h1>Posting</h1><p>Build Python tools.</p>
+  <button onclick="location.href='{next}'"><svg></svg><span>Apply now</span></button></main></body></html>"""
+NESTED_TWO_STEP_FORM = """<html><body><form method="post" action="/submitted">
+  <label for="fn">First Name</label><input id="fn" name="fn">
+  <label for="em">Email</label><input id="em" name="em" type="email">
+  <button type="button" onclick="this.remove(); document.getElementById('s').hidden = false">
+    <span>Next</span></button>
+  <button id="s" type="submit" hidden><span>Submit Application</span></button></form></body></html>"""
+
+
+def _single_card(fake: Portal, *cards: dict) -> None:
+    fake.cards_by_term = {"w27": [{"org": "Acme", "loc": "Ottawa, ON", **card} for card in cards]}
+
+
+def test_nested_apply_next_and_submit_buttons_complete_the_flow(portal):
+    bot, fake = portal
+    _single_card(fake, {"id": 80, "title": "Nested Intern"})
+    fake.posting_overrides = {80: (200, NESTED_POSTING.format(next="/job/80/apply"))}
+    fake.form = NESTED_TWO_STEP_FORM
+
+    result = bot.run(dry_run=False, max_applications=10, expand="no")[0]
+
+    assert result.status is ApplicationStatus.SUBMITTED, result.reason
+    assert len(bot.prompts) == 1 and len(fake.submitted) == 1
+
+
+def test_selector_overrides_replace_apply_next_and_submit_defaults(portal, tmp_path):
+    bot, fake = portal
+    path = tmp_path / "coop_selectors.json"
+    overrides = {"apply_button": "#go", "next_step_button": "#more", "submit_button": "#send"}
+    path.write_text(json.dumps(overrides), encoding="utf-8")
+    bot.selectors = load_selectors(path)
+    _single_card(fake, {"id": 81, "title": "Override Intern"})
+    fake.posting_overrides = {
+        81: (
+            200,
+            "<html><body><main><h1>Posting</h1><a href='/nowhere'><span>Apply now</span></a>"
+            "<a id='go' href='/job/81/apply'>Candidater</a></main></body></html>",
+        )
+    }
+    fake.form = (
+        "<html><body><form><label>First Name<input name='fn'></label><label>City<input name='c'></label>"
+        "<button type='button' onclick='window.wrong = true'>Next</button>"
+        "<button type='button' id='more' onclick=\"document.getElementById('send').hidden = false\">"
+        "Go on</button>"
+        "<button type='button' id='send' hidden>Finish</button></form></body></html>"
+    )
+
+    result = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+
+    assert result.status is ApplicationStatus.DRY_RUN, result.reason
+    assert "stopped before Submit" in result.reason
+
+
+class NoApplyLLM(FakeLLM):
+    """Fails the test when the Apply-button fallback is reached."""
+
+    def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+        if "visible clickable elements" in system_prompt:
+            pytest.fail("fallback LLM must not be called")
+        return super().query(system_prompt, user_input, timeout)
+
+
+def _serve(bot, pages: dict[str, str]) -> None:
+    """Serve fake employer/SSO pages; anything else on those hosts is a blank page."""
+    bot.context.route(
+        re.compile(r"^https://([\w.-]*employer\.test|login\.(live|microsoftonline)\.com)/"),
+        lambda r: r.fulfill(
+            body=pages.get(r.request.url, "<html><body>Sign in</body></html>"), content_type="text/html"
+        ),
+    )
+
+
+def _bounce(url: str) -> str:
+    return f"<html><body><p>Redirecting</p><script>location.replace('{url}')</script></body></html>"
+
+
+def _posting_with(control: str) -> str:
+    return f"<html><body><main><h1>Intern</h1><p>Build Python tools.</p>{control}</main></body></html>"
+
+
+@pytest.mark.parametrize("sso", ["https://login.live.com/x", "https://login.microsoftonline.com/x"])
+def test_employer_apply_to_microsoft_sign_in_needs_you_and_run_continues(portal, sso):
+    bot, fake = portal
+    bot.answerer = ScreeningAnswerer(NoApplyLLM(), "resume", {})
+    _single_card(
+        fake,
+        {"id": 90, "title": "External Posting", "href": "https://employer.test/job"},
+        {"id": 91, "title": "External Link"},
+        {"id": 92, "title": "External Popup"},
+        {"id": 93, "title": "External Script"},
+        {"id": 94, "title": "External Card Bounce", "href": "https://employer.test/bounce"},
+        {"id": 95, "title": "External Form", "href": "https://employer.test/form"},
+        {"id": 1, "title": "Healthy Intern"},
+    )
+    bounce = "https://employer.test/bounce"
+    fake.posting_overrides = {
+        91: (200, _posting_with(f'<a href="{bounce}">Apply</a>')),
+        92: (200, _posting_with(f'<a href="{bounce}" target="_blank">Apply</a>')),
+        93: (200, _posting_with(f"<button onclick=\"location.href='{bounce}'\">Apply</button>")),
+    }
+    _serve(
+        bot,
+        {
+            "https://employer.test/job": _posting_with(f'<a href="{sso}">Apply now</a>'),
+            bounce: _bounce(sso),
+            "https://employer.test/form": (
+                "<html><body><form><label>First Name<input name='fn'></label>"
+                f"<label>City<input name='c'></label><button type='button' onclick=\"location.href='{sso}'\">"
+                "Next</button></form></body></html>"
+            ),
+        },
+    )
+
+    results = bot.run(dry_run=True, max_applications=10, expand="no")
+
+    assert [r.title for r in results] == [
+        "External Posting",
+        "External Link",
+        "External Popup",
+        "External Script",
+        "External Card Bounce",
+        "External Form",
+        "Healthy Intern",
+    ]
+    for result in results[:-1]:
+        assert result.status is ApplicationStatus.NEEDS_YOU, (result.title, result.reason)
+        assert "sign-in" in result.reason and "needs-you" in result.screenshot
+    assert results[-1].status is ApplicationStatus.DRY_RUN
+
+
+INDEX_FORM_TO_SSO = (
+    "<html><body><form><label>First Name<input name='fn'></label><label>City<input name='c'></label>"
+    "<button type='button' onclick=\"location.href='/job/96/expired'\">Next</button></form></body></html>"
+)
+
+
+@pytest.mark.parametrize(
+    "posting_html",
+    [
+        _bounce("https://login.microsoftonline.com/x"),
+        _posting_with('<a href="/job/96/expired">Apply</a>'),
+        _posting_with(
+            '<a href="/job/96/expired">Apply</a><iframe src="https://employer.test/widget"></iframe>'
+        ),
+        _posting_with('<div role="button" onclick="location.href=\'/job/96/expired\'">Apply now</div>'),
+        INDEX_FORM_TO_SSO,
+    ],
+    ids=["open-card", "apply-link", "apply-link-with-employer-iframe", "fallback-click", "next-step"],
+)
+def test_index_session_expiry_still_stops_the_run(portal, posting_html):
+    class PickApply(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "visible clickable elements" in system_prompt:
+                index = next(i["index"] for i in json.loads(user_input) if i["text"] == "Apply now")
+                return json.dumps({"index": index})
+            return super().query(system_prompt, user_input, timeout)
+
+    bot, fake = portal
+    bot.answerer = ScreeningAnswerer(PickApply(), "resume", {})
+    _single_card(fake, {"id": 96, "title": "Expired Intern"}, {"id": 1, "title": "Never Reached"})
+    fake.posting_overrides = {96: (200, posting_html)}
+    _serve(
+        bot,
+        {
+            "https://login.microsoftonline.com/x": (
+                "<html><body>Sign in<iframe src='https://employer.test/fraud-check'></iframe></body></html>"
+            )
+        },
+    )
+    bot.context.route(
+        "https://index.test/job/96/expired",
+        lambda r: r.fulfill(body=_bounce("https://login.microsoftonline.com/x"), content_type="text/html"),
+    )
+
+    with pytest.raises(SessionExpiredError):
+        bot.run(dry_run=True, max_applications=10, expand="no")
+    assert bot.results == []
+
+
+def test_fixed_rule_click_on_sign_in_pages_needs_you_without_fallback_llm(portal):
+    bot, fake = portal
+    bot.answerer = ScreeningAnswerer(NoApplyLLM(), "resume", {})
+    pages = {
+        "https://employer.test/email": (
+            '<html><body><h1>Acme Careers</h1><form><input type="email"><button><span>Next</span></button>'
+            "</form></body></html>"
+        ),
+        "https://employer.test/email-lang": (
+            "<html><body><select name='lang'><option>EN</option></select><h1>Welcome</h1>"
+            '<input type="email" aria-label="Email"><button>Continue</button></body></html>'
+        ),
+        "https://employer.test/password": (
+            '<html><body><form><input name="user"><input type="password"><button>Go</button></form>'
+            "</body></html>"
+        ),
+        "https://employer.test/heading": "<html><body><h1>Sign in</h1><button>Google</button></body></html>",
+        "https://signin.employer.test/start": "<html><body><button>Use Google</button></body></html>",
+        "https://login.live.com/x": "<html><body>Sign in</body></html>",
+    }
+    _serve(bot, pages)
+    urls = list(pages)
+    _single_card(fake, *({"id": 100 + i, "title": url} for i, url in enumerate(urls[:-1])))
+    fake.cards_by_term["w27"].append(
+        {"id": 199, "title": urls[-1], "org": "A", "loc": "Ottawa", "href": "https://employer.test/ext"}
+    )
+    pages["https://employer.test/ext"] = _posting_with(f'<a href="{urls[-1]}">Apply</a>')
+    fake.posting_overrides = {
+        100 + i: (200, _posting_with(f'<a href="{url}">Apply</a>')) for i, url in enumerate(urls[:-1])
+    }
+
+    results = bot.run(dry_run=True, max_applications=10, expand="no")
+
+    assert len(results) == len(urls)
+    for result in results:
+        assert result.status is ApplicationStatus.NEEDS_YOU, (result.title, result.reason)
+        assert "sign-in" in result.reason and "needs-you" in result.screenshot
+
+
+def test_sign_in_links_and_email_fields_do_not_block_real_applications(portal):
+    bot, fake = portal
+    bot.answerer = ScreeningAnswerer(NoApplyLLM(), "resume", {})
+    chrome = '<header><a href="/login">Sign in</a><input type="password"></header>'
+    _serve(
+        bot,
+        {
+            "https://employer.test/posting": (
+                f"<html><body>{chrome}<main><h1>Intern</h1><p>Sign in with LinkedIn to see who you know.</p>"
+                '<a href="https://employer.test/apply?from=/login"><span>Apply now</span></a>'
+                '<form><input type="email"><button>Subscribe</button></form></main></body></html>'
+            ),
+            "https://employer.test/apply?from=/login": (
+                f"<html><body>{chrome}<h1>Your application</h1><p>Sign in to apply faster.</p><form>"
+                "<label>First Name<input name='fn'></label><label>Email<input type='email' name='em'></label>"
+                "<button>Submit</button></form></body></html>"
+            ),
+        },
+    )
+    _single_card(fake, {"id": 110, "title": "Real Form Intern"})
+    fake.posting_overrides = {110: (200, _posting_with('<a href="https://employer.test/posting">Apply</a>'))}
+
+    result = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+
+    assert result.status is ApplicationStatus.DRY_RUN, result.reason
+
+
+def test_fallback_clicks_apply_hidden_behind_long_navigation(portal):
+    class PickApply(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "visible clickable elements" in system_prompt:
+                items = json.loads(user_input)
+                assert len(items) == 50
+                return json.dumps({"index": next(i["index"] for i in items if i["text"] == "Apply now")})
+            return super().query(system_prompt, user_input, timeout)
+
+    bot, fake = portal
+    bot.answerer = ScreeningAnswerer(PickApply(), "resume", {})
+    nav = "".join(f'<a href="/n/{i}">Nav {i}</a> ' for i in range(65))
+    _single_card(fake, {"id": 120, "title": "Long Nav Intern"})
+    fake.posting_overrides = {
+        120: (
+            200,
+            f"<html><body><header><nav>{nav}</nav></header><main><h1>Intern</h1>"
+            '<div role="button" onclick="location.href=\'/job/120/apply\'">Apply now</div></main>'
+            "</body></html>",
+        )
+    }
+
+    result = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+
+    assert result.status is ApplicationStatus.DRY_RUN, result.reason
+
+
+def test_hidden_nested_submit_does_not_bypass_approval_or_shadow_visible_controls(portal):
+    bot, fake = portal
+    fake.form = (
+        '<html><body><form method="post" action="/submitted">'
+        '<label for="fn">First Name</label><input id="fn" name="fn">'
+        '<label for="q1">Why this role?</label><textarea id="q1" name="q1"></textarea>'
+        "<button hidden><span>Submit</span></button>"
+        '<button type="submit">Continue</button>'
+        '<button type="submit"><span>Submit Application</span></button>'
+        "</form></body></html>"
+    )
+    _single_card(fake, {"id": 121, "title": "Hidden Submit Guard Intern"})
+    fake.posting_overrides = {
+        121: (
+            200,
+            _posting_with(
+                "<button hidden><span>Apply</span></button>"
+                '<a href="/job/121/apply"><span>Apply now</span></a>'
+            ),
+        )
+    }
+
+    dry_res = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+    assert dry_res.status is ApplicationStatus.DRY_RUN, dry_res.reason
+    assert fake.submitted == []
+
+    # Live mode must prompt for approval and only submit after approval.
+    bot.prompts.clear()
+    live_res = bot.run(dry_run=False, max_applications=10, expand="no")[0]
+    assert live_res.status is ApplicationStatus.SUBMITTED, live_res.reason
+    assert len(bot.prompts) == 1
+    assert len(fake.submitted) == 1
+
+
+def test_direct_microsoft_apply_link_on_index_posting_returns_needs_you_and_continues(portal):
+    bot, fake = portal
+    _serve(
+        bot,
+        {
+            "https://login.live.com/oauth20_authorize": "<html><body>Sign in</body></html>",
+            "https://login.microsoftonline.com/common/oauth2": "<html><body>Sign in</body></html>",
+        },
+    )
+    _single_card(
+        fake,
+        {"id": 122, "title": "Direct Live Link Intern"},
+        {"id": 123, "title": "Direct MSFT Blank Intern"},
+        {"id": 124, "title": "Normal Following Intern"},
+    )
+    fake.posting_overrides = {
+        122: (200, _posting_with('<a href="https://login.live.com/oauth20_authorize">Apply</a>')),
+        123: (
+            200,
+            _posting_with(
+                '<a target="_blank" href="https://login.microsoftonline.com/common/oauth2">Apply</a>'
+            ),
+        ),
+    }
+
+    results = {r.title: r for r in bot.run(dry_run=True, max_applications=10, expand="no")}
+    assert results["Direct Live Link Intern"].status is ApplicationStatus.NEEDS_YOU
+    assert results["Direct MSFT Blank Intern"].status is ApplicationStatus.NEEDS_YOU
+    assert results["Normal Following Intern"].status is ApplicationStatus.DRY_RUN
+
+
+def test_header_signin_button_with_formless_email_alert_does_not_block_posting(portal):
+    bot, fake = portal
+    bot.answerer = ScreeningAnswerer(NoApplyLLM(), "resume", {})
+    _serve(
+        bot,
+        {
+            "https://employer.test/posting-alert": (
+                "<html><body><header><button>Sign in</button></header><main><h1>Intern</h1>"
+                '<a href="https://employer.test/apply-ok"><span>Apply now</span></a>'
+                '<input type="email" placeholder="Job alerts"><button>Subscribe</button>'
+                "</main></body></html>"
+            ),
+            "https://employer.test/apply-ok": FORM,
+        },
+    )
+    _single_card(fake, {"id": 125, "title": "Alert Posting Intern"})
+    fake.posting_overrides = {
+        125: (200, _posting_with('<a href="https://employer.test/posting-alert">Apply</a>'))
+    }
+
+    result = bot.run(dry_run=True, max_applications=10, expand="no")[0]
+    assert result.status is ApplicationStatus.DRY_RUN, result.reason

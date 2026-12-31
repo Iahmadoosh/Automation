@@ -5,22 +5,26 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
-from playwright.sync_api import BrowserContext, Dialog, Locator, Page, Response
+from playwright.sync_api import BrowserContext, Dialog, Locator, Page, Request, Response
 from playwright.sync_api import Error as PlaywrightError
 
 from adapters.apply_fallback import (
     FALLBACK_POST_CLICK_WAIT_MS,
+    SIGNIN_REASON,
     ClickableElement,
     classify_post_click,
     collect_clickable_elements,
+    is_signin_page,
     pick_apply_element,
+    read_signin_signals,
     save_elements_json,
 )
 from adapters.browser_utils import click_and_follow, first_visible, goto_with_backoff, settle
@@ -248,6 +252,18 @@ def _safe_name(text: str) -> str:
     return re.sub(r"[^\w.-]+", "_", text)[:60] or "posting"
 
 
+def _site(url: str) -> str:
+    """Registrable domain, so every *.uottawa.ca host (IndEX, its SSO relays) counts as one site."""
+    return ".".join((urlsplit(url).hostname or "").split(".")[-2:])
+
+
+def _is_main_frame(request: Request) -> bool:
+    try:
+        return request.frame.parent_frame is None
+    except PlaywrightError:  # a popup's first navigation is requested before its frame exists
+        return True
+
+
 def _ask_yes_no(prompt: str) -> bool:
     try:
         return input(prompt).strip().lower() in ("y", "yes")
@@ -298,7 +314,6 @@ class UOttawaCoopApplier:
         self._current_term = ""
         self._last_http_status: int | None = None
         self._last_requested_url = ""
-        self._last_advance_page: Page | None = None
         self._dialogs: list[str] = []
         self.results: list[ApplicationResult] = []  # kept so a run that fails midway can still be reported
         self.on_progress: Callable[[], None] | None = None  # e.g. keeps the run lock fresh
@@ -313,6 +328,32 @@ class UOttawaCoopApplier:
         dialog.dismiss()
 
     # ------------------------------------------------------------------ session + board
+
+    def _is_employer_url(self, url: str) -> bool:
+        index_sites = {_site(self.settings.base_url), _site(self._board_url), ""}
+        return _site(url) not in index_sites and not self.navigator.is_sso_url(url)
+
+    @contextmanager
+    def _employer_hops(self, start_url: str = "") -> Iterator[list[str]]:
+        """Collect the employer URLs a navigation passes through, starting page included.
+
+        A Microsoft sign-in reached through one is the employer's; otherwise the IndEX session expired.
+        """
+        hops = [start_url] if self._is_employer_url(start_url) else []
+
+        def record(request: Request) -> None:
+            if (
+                request.is_navigation_request()
+                and _is_main_frame(request)
+                and self._is_employer_url(request.url)
+            ):
+                hops.append(request.url)
+
+        self.context.on("request", record)
+        try:
+            yield hops
+        finally:
+            self.context.remove_listener("request", record)
 
     def save_session(self) -> None:
         self.settings.auth_path.parent.mkdir(parents=True, exist_ok=True)
@@ -364,14 +405,17 @@ class UOttawaCoopApplier:
         current = next((c for c in self.navigator.scrape_cards(board) if c.key == card.key), None)
         if current is None:
             raise LayoutChangedError("Listing is no longer on the filtered board.")
-        if canonical_href(current.href):
-            work = self.context.new_page()
-            self._last_requested_url = urljoin(board.url, current.href)
-            self._last_http_status = goto_with_backoff(work, self._last_requested_url)
-            settle(work)
-        else:
-            work = click_and_follow(self.context, board, board.locator(f'[data-coop-card="{current.idx}"]'))
-        self.navigator.check_session(work)
+        with self._employer_hops() as hops:
+            if canonical_href(current.href):
+                work = self.context.new_page()
+                self._last_requested_url = urljoin(board.url, current.href)
+                self._last_http_status = goto_with_backoff(work, self._last_requested_url)
+                settle(work)
+            else:
+                card_link = board.locator(f'[data-coop-card="{current.idx}"]')
+                work = click_and_follow(self.context, board, card_link)
+        if not hops:
+            self.navigator.check_session(work)
         self.throttle.pause()
         return work
 
@@ -396,43 +440,63 @@ class UOttawaCoopApplier:
         rich = any(f.tag in ("textarea", "select") or f.type in ("file", "radio") for f in fields)
         return rich or sum(f.type in ("text", "email", "tel") for f in fields) >= 2
 
-    def _advance_to_form(self, page: Page) -> Page | None:
+    def _advance_to_form(self, page: Page) -> tuple[str, Page, str]:
         """Click through intermediary pages (Apply / Continue to Application / redirect notice)."""
-        self._last_advance_page = page
+        clicked_any = False
         for _ in range(MAX_ADVANCE_HOPS):
-            self._last_advance_page = page
             if self._has_form(page):
-                return page
-            button = first_visible([page.locator(self.selectors.apply_button)], timeout_ms=4000)
+                return "form", page, ""
+            button = first_visible(
+                [page.locator(self.selectors.apply_button).filter(visible=True)], timeout_ms=4000
+            )
             if button is None:
-                return None
+                if clicked_any and self._on_signin_page(page):
+                    return "needs_you", page, SIGNIN_REASON
+                return "no_application_form", page, ""
             text = (button.inner_text() or button.get_attribute("value") or "").strip()
+            raw_href = (button.get_attribute("href") or "").strip()
+            direct_sso = bool(raw_href and self.navigator.is_sso_url(urljoin(page.url, raw_href)))
             print(f"  Clicking '{text[:50]}'")
-            page = click_and_follow(self.context, page, button)
-            self.navigator.check_session(page)
+            with self._employer_hops(page.url) as hops:
+                page = click_and_follow(self.context, page, button)
+            clicked_any = True
+            if not hops and not direct_sso:
+                self.navigator.check_session(page)
+            if self._on_signin_page(page):
+                return "needs_you", page, SIGNIN_REASON
             self.throttle.pause()
-        self._last_advance_page = page
-        return page if self._has_form(page) else None
+        return "form" if self._has_form(page) else "no_application_form", page, ""
 
-    def _has_visible_password_input(self, page: Page) -> bool:
-        try:
-            return page.locator('input[type="password"]').first.is_visible()
-        except PlaywrightError:
-            return False
+    def _on_signin_page(self, page: Page) -> bool:
+        signals = read_signin_signals(page)
+        has_apply = page.locator(self.selectors.apply_button).filter(visible=True).first.is_visible()
+        return is_signin_page(
+            url=page.url,
+            is_sso=self.navigator.on_sso(page),
+            has_password_input=signals.has_password_input,
+            has_email_only_prompt=signals.has_email_only_prompt,
+            is_application_page=self._has_form(page) or has_apply,
+            heading=signals.heading,
+            body_text=page.inner_text("body"),
+            has_apply_control=has_apply,
+        )
 
     def _inspect_post_click(self, before_url: str, page: Page) -> tuple[str, str]:
         try:
             has_form = self._has_form(page)
             body_text = page.inner_text("body")
+            signals = read_signin_signals(page)
         except PlaywrightError:
             return "no_application_form", ""
         return classify_post_click(
             before_url=before_url,
             after_url=page.url,
             is_sso=self.navigator.on_sso(page),
-            has_password_input=self._has_visible_password_input(page),
+            has_password_input=signals.has_password_input,
             has_form=has_form,
             body_text=body_text,
+            has_email_only_prompt=signals.has_email_only_prompt,
+            heading=signals.heading,
         )
 
     def _click_fallback_control(self, page: Page, target: Locator) -> tuple[str, Page, str]:
@@ -481,7 +545,13 @@ class UOttawaCoopApplier:
             return "no_application_form", page, "", elements
         print(f"  Clicking fallback '{pick.element.text[:50]}'")
         locator = frame.locator(f'[data-coop-apply-idx="{pick.element.index}"]')
-        outcome, after_page, detail = self._click_fallback_control(page, locator)
+        direct_sso = bool(
+            pick.element.href and self.navigator.is_sso_url(urljoin(page.url, pick.element.href))
+        )
+        with self._employer_hops(page.url) as hops:
+            outcome, after_page, detail = self._click_fallback_control(page, locator)
+        if not hops and not direct_sso:
+            self.navigator.check_session(after_page)
         if outcome == "no_application_form":
             return (
                 outcome,
@@ -580,6 +650,14 @@ class UOttawaCoopApplier:
         page.screenshot(path=str(path), full_page=True)
         return str(path)
 
+    def _needs_you(
+        self, page: Page, posting: Posting, result: ApplicationResult, reason: str
+    ) -> ApplicationResult:
+        result.status = ApplicationStatus.NEEDS_YOU
+        result.reason = reason
+        result.screenshot = self._screenshot(page, posting, "needs-you")
+        return result
+
     def capture_failure(self, page: Page, label: str) -> str:
         """Screenshot + HTML for diagnosis. Typed passwords are DOM properties, not serialised."""
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -613,40 +691,40 @@ class UOttawaCoopApplier:
             result.status = ApplicationStatus.ALREADY_APPLIED
             return result
         self._dialogs.clear()
-        form_page = self._advance_to_form(page)
-        if form_page is None:
-            current_page = self._last_advance_page or page
-            outcome, target_page, detail, elements = self._fallback_apply(current_page)
-            if outcome == "form":
-                form_page = target_page
-            elif outcome == "needs_you":
-                result.status = ApplicationStatus.NEEDS_YOU
-                result.reason = detail
-                result.screenshot = self._screenshot(target_page, posting, "needs-you")
-                return result
-            else:
+        outcome, form_page, detail = self._advance_to_form(page)
+        if outcome == "no_application_form":
+            outcome, form_page, detail, elements = self._fallback_apply(form_page)
+            if outcome == "no_application_form":
                 result.status = ApplicationStatus.NO_APPLY_BUTTON
                 result.reason = (
                     detail
                     or "no Apply button or form found (closed, external, or selectors need calibration)"
                 )
-                result.screenshot = self._screenshot(target_page, posting, "no-form")
+                result.screenshot = self._screenshot(form_page, posting, "no-form")
                 save_elements_json(Path(result.screenshot).with_suffix(".elements.json"), elements)
                 return result
+        if outcome == "needs_you":
+            return self._needs_you(form_page, posting, result, detail)
 
         job = JobContext(posting.title, posting.company, posting.description)
         handled: set = set()
         for _ in range(MAX_FORM_STEPS):
             self._fill_current_step(form_page, job, result, handled)
-            submit = form_page.locator(self.selectors.submit_button).first
+            submit = form_page.locator(self.selectors.submit_button).filter(visible=True).first
             if submit.is_visible():
                 break
-            next_step = form_page.locator(self.selectors.next_step_button).first
+            next_step = form_page.locator(self.selectors.next_step_button).filter(visible=True).first
             if not next_step.is_visible():
                 raise LayoutChangedError("Application form shows neither a Next nor a Submit button.")
-            next_step.click()
-            settle(form_page)
-            self.navigator.check_session(form_page)
+            with self._employer_hops(form_page.url) as hops:
+                next_step.click()
+                settle(form_page)
+            if not hops:
+                self.navigator.check_session(form_page)
+            if self.navigator.on_sso(form_page):
+                return self._needs_you(
+                    form_page, posting, result, "employer sign-in required to continue the application"
+                )
             self.throttle.pause()
         else:
             raise LayoutChangedError(f"Application form exceeded {MAX_FORM_STEPS} steps.")
@@ -701,7 +779,7 @@ class UOttawaCoopApplier:
             result.reason = "session expired after Submit"
             result.screenshot = self._screenshot(form_page, posting, "submit-unconfirmed")
             return result
-        if form_page.locator(self.selectors.submit_button).first.is_visible():
+        if form_page.locator(self.selectors.submit_button).filter(visible=True).first.is_visible():
             # e.g. "This field is required" kept the form open: not applied, don't record it.
             result.status = ApplicationStatus.ERROR
             result.reason = "form still open after Submit (validation error?); check the screenshot"
@@ -808,6 +886,9 @@ class UOttawaCoopApplier:
         interrupted = False
         try:
             work = self._open_card(card)
+            if self.navigator.on_sso(work):
+                reason = "employer sign-in required to open the posting"
+                return self._needs_you(work, self.read_posting(work, card), result, reason)
             body_text = work.inner_text("body")
             closed = closed_posting_reason(self._last_requested_url, work.url, body_text)
             if closed:

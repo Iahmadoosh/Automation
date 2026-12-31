@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 MAX_CLICKABLE_ELEMENTS = 50
 FALLBACK_POST_CLICK_WAIT_MS = 3500
+SIGNIN_REASON = "sign-in required after clicking Apply"
 
 APPLY_SYSTEM_PROMPT = (
     "You are given a JSON array of visible clickable elements from a job posting page. "
@@ -79,8 +80,14 @@ _NAV_PATH_SEGMENTS = frozenset(
 )
 _APPLY_QUERY_KEYS = frozenset({"apply", "job", "jobid", "job_id", "posting", "postingid", "pid", "id"})
 
-_SIGNIN_URL = re.compile(
-    r"(?:/|^)(?:sign[-_]?in|log[-_]?in|oauth2?|authorize|sso|auth|account/login)(?:/|\?|$)",
+_SIGNIN_PATH = re.compile(
+    r"/(?:sign[-_]?in|log[-_]?in|oauth2?|authorize|sso|auth)(?:[/?.;]|$)",
+    re.IGNORECASE,
+)
+_SIGNIN_HOST = re.compile(r"^(?:sign-?in|log-?in|logon|oauth2?|auth|sso|idp|identity|accounts?|id)\.")
+_SIGNIN_HEADING = re.compile(
+    r"^(?:please\s+)?(?:(?:sign|log)[\s-]?in(?:\s+(?:to|with|or)\b.*)?"
+    r"|connexion|connectez-vous\b.*|se\s+connecter\b.*)[\s.:!]*$",
     re.IGNORECASE,
 )
 _SIGNIN_TEXT = re.compile(
@@ -91,11 +98,47 @@ _SIGNIN_TEXT = re.compile(
     re.IGNORECASE,
 )
 
-# Collect visible clickable controls in one frame and tag each with data-coop-apply-idx.
+# Sign-in evidence outside the page header/footer. An email-only prompt is a page whose single
+# fillable field is an email/username next to a Continue-style button; searches and language pickers
+# don't count as fields, while file inputs count even when a styled button hides them.
+SIGNIN_SIGNALS_JS = r"""
+() => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const inChrome = el => {
+    const chrome = el.closest(
+      'nav, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]');
+    return !!chrome && !chrome.closest('main, [role="main"], article, section, form');
+  };
+  const names = el => [el.name, el.id, el.autocomplete, el.placeholder, el.getAttribute('aria-label'),
+    ...Array.from(el.labels || []).map(l => l.innerText)].join(' ');
+  const fields = Array.from(document.querySelectorAll('input, textarea, select')).filter(el =>
+    !['hidden', 'submit', 'button', 'image', 'reset', 'checkbox', 'search'].includes(el.type)
+    && (visible(el) || el.type === 'file') && !inChrome(el)
+    && !/(?<!re)search|keyword/i.test(names(el))
+    && !(el.tagName === 'SELECT' && /lang|locale/i.test(names(el))));
+  const [only] = fields;
+  const isIdentity = fields.length === 1 && only.tagName === 'INPUT' && ['email', 'text'].includes(only.type)
+    && (only.type === 'email' || /e-?mail|courriel|user\s*_?name|login/i.test(names(only)));
+  const buttons = isIdentity
+    ? Array.from((only.form || document).querySelectorAll(
+        'button, input[type="submit"], input[type="button"], [role="button"]'))
+    : [];
+  const heading = Array.from(document.querySelectorAll('h1, h2')).find(h => visible(h) && !inChrome(h));
+  return {
+    password: fields.some(el => el.type === 'password'),
+    emailOnly: buttons.some(b => visible(b) && !inChrome(b)
+      && /^(continue|next|sign ?in|log ?in|send ?code|continuer|suivant|connexion|se connecter)\b/i.test(
+        clean(b.innerText || b.value || b.getAttribute('aria-label')))),
+    heading: heading ? clean(heading.innerText) : '',
+  };
+}
+"""
+
+# Collect every visible clickable control in one frame and tag each with data-coop-apply-idx.
 COLLECT_CLICKABLES_JS = r"""
-({startIdx, limit, inIframe}) => {
+({startIdx, inIframe}) => {
   document.querySelectorAll('[data-coop-apply-idx]').forEach(e => e.removeAttribute('data-coop-apply-idx'));
-  if (limit <= 0) return [];
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const navChrome = 'nav, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]';
   const landmark = document.querySelector(
@@ -120,7 +163,6 @@ COLLECT_CLICKABLES_JS = r"""
   const out = [];
   let idx = startIdx;
   for (const el of document.querySelectorAll(selector)) {
-    if (out.length >= limit) break;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0) {
@@ -285,17 +327,18 @@ def pick_apply_element(
 def collect_clickable_elements(
     page: Page, *, limit: int = MAX_CLICKABLE_ELEMENTS
 ) -> tuple[list[ClickableElement], dict[int, Frame]]:
-    """Collect a capped compact list of visible clickable controls across the page and iframes."""
+    """Collect visible clickable controls across the page and iframes, likeliest Apply controls first.
+
+    Ranked before capping so long navigation menus can't push the Apply button out. Indices keep the
+    values tagged in the DOM, so they are unique but not contiguous.
+    """
     elements: list[ClickableElement] = []
     frame_by_idx: dict[int, Frame] = {}
     for frame in page.frames:
-        remaining = limit - len(elements)
-        if remaining <= 0:
-            break
         try:
             raw_items = frame.evaluate(
                 COLLECT_CLICKABLES_JS,
-                {"startIdx": len(elements), "limit": remaining, "inIframe": frame != page.main_frame},
+                {"startIdx": len(elements), "inIframe": frame != page.main_frame},
             )
         except PlaywrightError as exc:
             logger.warning("Skipped frame while collecting clickable elements: %s", str(exc).splitlines()[0])
@@ -304,7 +347,9 @@ def collect_clickable_elements(
             element = ClickableElement.from_dict(item)
             elements.append(element)
             frame_by_idx[element.index] = frame
-    return elements, frame_by_idx
+    elements.sort(key=lambda e: (not e.in_posting_container, not _APPLY_TEXT.search(e.text)))
+    kept = elements[:limit]
+    return kept, {e.index: frame_by_idx[e.index] for e in kept}
 
 
 def save_elements_json(path: Path, elements: Sequence[ClickableElement]) -> Path:
@@ -315,6 +360,46 @@ def save_elements_json(path: Path, elements: Sequence[ClickableElement]) -> Path
     return path
 
 
+@dataclass(frozen=True)
+class SigninSignals:
+    has_password_input: bool
+    has_email_only_prompt: bool
+    heading: str
+
+
+def read_signin_signals(page: Page) -> SigninSignals:
+    raw = page.evaluate(SIGNIN_SIGNALS_JS)
+    return SigninSignals(raw["password"], raw["emailOnly"], raw["heading"])
+
+
+def is_signin_page(
+    *,
+    url: str,
+    is_sso: bool,
+    has_password_input: bool,
+    has_email_only_prompt: bool,
+    is_application_page: bool,
+    heading: str,
+    body_text: str,
+    has_apply_control: bool = False,
+) -> bool:
+    """True when a page asks to sign in. Weak evidence never overrides a form or Apply control."""
+    parts = urlsplit(url)
+    if (
+        is_sso
+        or has_password_input
+        or (has_email_only_prompt and not has_apply_control)
+        or _SIGNIN_PATH.search(parts.path)
+        or _SIGNIN_PATH.search(parts.fragment)
+    ):
+        return True
+    return not is_application_page and bool(
+        _SIGNIN_HOST.search(parts.hostname or "")
+        or _SIGNIN_HEADING.search(heading)
+        or _SIGNIN_TEXT.search((body_text or "")[:2000])
+    )
+
+
 def classify_post_click(
     *,
     before_url: str,
@@ -323,15 +408,20 @@ def classify_post_click(
     has_password_input: bool,
     has_form: bool,
     body_text: str,
+    has_email_only_prompt: bool = False,
+    heading: str = "",
 ) -> tuple[str, str]:
     """Classify the page after clicking a fallback apply control: form, needs_you, or no_application_form."""
-    if (
-        is_sso
-        or has_password_input
-        or _SIGNIN_URL.search(after_url)
-        or (not has_form and _SIGNIN_TEXT.search((body_text or "")[:2000]))
+    if is_signin_page(
+        url=after_url,
+        is_sso=is_sso,
+        has_password_input=has_password_input,
+        has_email_only_prompt=has_email_only_prompt,
+        is_application_page=has_form,
+        heading=heading,
+        body_text=body_text,
     ):
-        return "needs_you", "sign-in required after clicking Apply"
+        return "needs_you", SIGNIN_REASON
     if has_form:
         return "form", ""
     after_scheme = urlsplit(after_url).scheme.lower()

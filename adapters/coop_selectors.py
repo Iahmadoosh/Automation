@@ -12,6 +12,20 @@ from pathlib import Path
 from core.errors import ConfigError
 
 
+def _text_starts(tag: str, words: str, end: str = "") -> str:
+    """CSS for a tag whose whole text starts with words, whether plain or nested in child elements.
+
+    :text-matches only hits the innermost matching element, so nested text needs :has(). The :not()
+    pair keeps the start anchor on the tag itself: "Do not <b>apply</b>" must not match.
+    """
+    starts = rf':text-matches("^\\s*({words}){end}", "i")'
+    elsewhere = rf':text-matches("^(?!\\s*({words}){end})[^]*({words})", "i")'
+    return f"{tag}{starts}, {tag}:has({starts}):not({elsewhere}):not(:has({elsewhere}))"
+
+
+_APPLY_WORDS = "apply|continue to application|proceed to application"
+
+
 @dataclass(frozen=True)
 class CoopSelectors:
     # Experiential Learning dashboard
@@ -27,19 +41,19 @@ class CoopSelectors:
     hide_applied_checkbox: str = ""
     # Posting -> application form
     apply_button: str = (
-        'button:text-matches("^(apply|continue to application|proceed to application)", "i"), '
-        'a:text-matches("^(apply|continue to application|proceed to application)", "i"), '
+        f"{_text_starts('button', _APPLY_WORDS)}, {_text_starts('a', _APPLY_WORDS)}, "
         'input[type="submit"][value^="Apply" i], input[type="button"][value^="Apply" i]'
     )
     # Empty = auto-detect: the <form> holding the most inputs on the page.
     application_form: str = ""
     next_step_button: str = (
-        'button:text-matches("^(next|continue)$", "i"), '
-        'input[type="submit"][value^="Next" i], input[type="submit"][value^="Continue" i]'
+        _text_starts("button", "next|continue", end=r"\\s*$")
+        + ', input[type="submit"][value^="Next" i], input[type="submit"][value^="Continue" i]'
+        ', input[type="button"][value^="Next" i], input[type="button"][value^="Continue" i]'
     )
     submit_button: str = (
-        'button:text-matches("^submit", "i"), input[type="submit"][value^="Submit" i], '
-        'button:text-matches("^soumettre", "i")'
+        _text_starts("button", "submit|soumettre")
+        + ', input[type="submit"][value^="Submit" i], input[type="button"][value^="Submit" i]'
     )
     already_applied_regex: str = r"already applied|application (was )?submitted|vous avez déjà postulé"
     # Text that proves the portal accepted a Submit; without it the result is submit_unconfirmed.
