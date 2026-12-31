@@ -174,7 +174,8 @@ def portal(tmp_path):
     fake = Portal()
     with sync_api.sync_playwright() as p:
         try:
-            browser = p.chromium.launch(headless=True)
+            # HTTP redirects skip context.route, so no hostname may resolve: routed pages don't need DNS.
+            browser = p.chromium.launch(headless=True, args=["--host-resolver-rules=MAP * ~NOTFOUND"])
         except sync_api.Error as exc:
             pytest.skip(f"Chromium not installed: {exc}")
         context = browser.new_context()
@@ -499,10 +500,15 @@ def test_unreadable_posting_pages_error_without_calling_llm(portal):
 def test_sign_in_redirect_after_submit_is_unconfirmed_and_not_recorded(portal):
     bot, fake = portal
     fake.after_submit = "sso"
-    bot.context.route("https://login.microsoftonline.com/**", lambda r: r.fulfill(body="Sign in"))
+    sso_failures: list[str | None] = []
+    bot.context.on(
+        "requestfailed",
+        lambda r: sso_failures.append(r.failure) if "login.microsoftonline.com" in r.url else None,
+    )
 
     result = bot.run(dry_run=False, max_applications=1, expand="no")[0]
 
+    assert sso_failures == ["net::ERR_NAME_NOT_RESOLVED"]  # the redirect never left the machine
     assert result.status is ApplicationStatus.SUBMIT_UNCONFIRMED
     assert result.reason == "session expired after Submit"
     assert result.screenshot.endswith(".png")
