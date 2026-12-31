@@ -359,6 +359,10 @@ def closed_posting_reason(requested_url: str, final_url: str, body_text: str) ->
     return None
 
 
+_WORK_AUTH_COUNTRY = (
+    r"(?:canada|united\s+states|u\.s\.a?\.?|usa|us|united\s+kingdom|u\.k\.?|uk"
+    r"|european\s+union|eu|ireland|australia|germany|france|mexico|india|china|japan)"
+)
 _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -369,10 +373,11 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:legally\s+(?:authori[sz]\w*|eligib\w*|entitled|permitted|able)\s+to\s+work"
-            r"|authori[sz]\w*\s+to\s+work|eligib\w*\s+to\s+work\s+in\b"
+            r"\b(?:legally\s+(?:authori[sz]\w*|eligib\w*|entitled|permitted|allowed|able)\s+to\s+work"
+            r"|can\s+you\s+legally\s+work|authori[sz]\w*\s+to\s+work|eligib\w*\s+to\s+work"
+            rf"|(?:entitled|permitted|allowed|able)\s+to\s+(?:legally\s+)?work\s+in\s+(?:the\s+)?{_WORK_AUTH_COUNTRY}"
             r"|(?:legal\s+)?right\s+to\s+work|(?:work|employment)\s+authori[sz]\w*"
-            r"|autoris[ée]e?s?\s+[àa]\s+travailler|droit\s+(?:l[ée]gal\s+)?de\s+travailler"
+            r"|autoris[ée](?:\(e\)|e)?s?\s+[àa]\s+travailler|droit\s+(?:l[ée]gal\s+)?de\s+travailler"
             r"|admissible\s+[àa]\s+travailler)\b",
             re.IGNORECASE,
         ),
@@ -414,9 +419,16 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "self_identification",
     ),
 )
+_WORK_AUTH_POSITIVE = re.compile(
+    r"^\s*(?:are\s+you\b|do\s+you\s+have\b|can\s+you\b|i\s+(?:am|confirm)\b"
+    r"|(?:work|employment)\s+authori[sz]ation\s*[:?]?\s*$"
+    r"|[êe]tes-vous\b|avez-vous\s+le\s+droit\b)",
+    re.IGNORECASE,
+)
 _WORK_AUTH_DISQUALIFIER = re.compile(
     r"(?:\b(?:need|needs|needing|require|requires|requiring|temporary|temporaire|expir\w*"
-    r"|restrict\w*|limit\w*|condition\w*|not|permit|permis|visa|status|statut|type)\b|n't\b)",
+    r"|pending|revok\w*|lack\w*|restrict\w*|limit\w*|condition\w*|not|permit|permis"
+    r"|visa|status|statut|type)\b|n't\b)",
     re.IGNORECASE,
 )
 _OTHER_COUNTRY_RE = re.compile(
@@ -460,8 +472,10 @@ def profile_attestation_value(question: str, profile: Mapping) -> str | None:
     key = matched_keys[0]
     if key == "work_permit_status":
         return None
-    if key == "work_authorized" and _WORK_AUTH_DISQUALIFIER.search(question.replace("\u2019", "'")):
-        return None
+    if key == "work_authorized":
+        norm_q = question.replace("\u2019", "'")
+        if _WORK_AUTH_DISQUALIFIER.search(norm_q) or not _WORK_AUTH_POSITIVE.search(norm_q):
+            return None
     if key in ("work_authorized", "requires_sponsorship") and _mentions_non_canada_country(question):
         return None
     eeo = profile.get("eeo") if isinstance(profile.get("eeo"), Mapping) else {}

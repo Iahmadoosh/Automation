@@ -761,6 +761,7 @@ class WorkdayApplier:
                 apply_btn = self._visible(page, self.wd.apply_button)
                 if apply_btn is not None:
                     self._click_and_settle(page, apply_btn)
+                    form_started = True
                     continue
 
             return self._fail_with_alert(
