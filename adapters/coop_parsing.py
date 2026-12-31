@@ -361,23 +361,34 @@ def closed_posting_reason(requested_url: str, final_url: str, body_text: str) ->
 
 _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"\b(?:legally\s+(?:authorized|eligible)\s+to\s+work|work\s+authoriz)", re.IGNORECASE),
+        re.compile(
+            r"\b(?:(?:legally\s+)?(?:authoriz\w*|eligib\w*|entitled|permitted)\s+to\s+work"
+            r"|work\s+authoriz\w*|work\s+permit)\b",
+            re.IGNORECASE,
+        ),
         "work_authorized",
     ),
     (
-        re.compile(r"\b(?:sponsorship|visa\s+sponsor|immigration\s+sponsor)", re.IGNORECASE),
+        re.compile(
+            r"\b(?:sponsorship|visa\s+sponsor\w*|immigration\s+sponsor\w*|require\s+(?:a\s+)?visa)\b",
+            re.IGNORECASE,
+        ),
         "requires_sponsorship",
     ),
     (
-        re.compile(r"\b(?:citizenship|citizen|permanent\s+resident)", re.IGNORECASE),
+        re.compile(r"\b(?:citizenship|citizen|permanent\s+resident)\b", re.IGNORECASE),
         "citizenship",
     ),
     (
-        re.compile(r"\b(?:gender|pronouns?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:gender|pronouns?|sex)\b", re.IGNORECASE),
         "gender",
     ),
     (
-        re.compile(r"\b(?:race|ethnicity|visible\s+minority|indigenous)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:race|ethnicity|hispanic|latino|latina|latinx|visible\s+minority"
+            r"|indigenous|aboriginal|first\s+nations|m[ée]tis|inuit)\b",
+            re.IGNORECASE,
+        ),
         "ethnicity",
     ),
     (
@@ -389,10 +400,16 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "disability_status",
     ),
     (
-        re.compile(r"\b(?:sexual\s+orientation|lgbtq|self[- ]?identif|eeo|equal\s+employment)\b", re.I),
+        re.compile(r"\b(?:sexual\s+orientation|lgbtq\w*|self[- ]?identif\w*|eeo|equal\s+employment)\b", re.I),
         "self_identification",
     ),
 )
+_OTHER_COUNTRY_RE = re.compile(
+    r"\b(?:united\s+states|u\.s\.a?\.|usa|united\s+kingdom|u\.k\.|european\s+union"
+    r"|australia|germany|france|india|china|japan|mexico)\b",
+    re.IGNORECASE,
+)
+_OTHER_COUNTRY_CODE_RE = re.compile(r"\b(?:US|UK|EU)\b")
 
 
 def is_legal_or_eeo_question(question: str) -> bool:
@@ -402,18 +419,24 @@ def is_legal_or_eeo_question(question: str) -> bool:
 
 def profile_attestation_value(question: str, profile: Mapping) -> str | None:
     """Explicit value from profile.json for a legal/EEO question, or None (never guessed)."""
-    eeo = profile.get("eeo") if isinstance(profile.get("eeo"), Mapping) else {}
-    for pattern, key in _LEGAL_EEO_PATTERNS:
-        if not pattern.search(question):
-            continue
-        raw = profile.get(key)
-        if raw is None and key in eeo:
-            raw = eeo.get(key)
-        if isinstance(raw, bool):
-            return "Yes" if raw else "No"
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
+    matched_keys = [key for pattern, key in _LEGAL_EEO_PATTERNS if pattern.search(question)]
+    if len(matched_keys) > 1 and "self_identification" in matched_keys:
+        matched_keys = [key for key in matched_keys if key != "self_identification"]
+    if len(matched_keys) != 1:
         return None
+    key = matched_keys[0]
+    if key == "work_authorized" and (
+        _OTHER_COUNTRY_RE.search(question) or _OTHER_COUNTRY_CODE_RE.search(question)
+    ):
+        return None
+    eeo = profile.get("eeo") if isinstance(profile.get("eeo"), Mapping) else {}
+    raw = profile.get(key)
+    if raw is None and key in eeo:
+        raw = eeo.get(key)
+    if isinstance(raw, bool):
+        return "Yes" if raw else "No"
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
     return None
 
 

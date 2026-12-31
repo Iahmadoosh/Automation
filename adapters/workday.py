@@ -66,6 +66,27 @@ _SESSION_EXPIRED_RE = re.compile(
 
 
 _END = r"\\s*$"
+_NEXT_BUTTON_TEXT = re.compile(
+    r"^(?:save\s*(?:and|&)\s*continue|next|continue|suivant|continuer|enregistrer\s+et\s+continuer)$",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|don'?t|do\s+not|prefer\s+not|decline|none|without)\b",
+    re.IGNORECASE,
+)
+
+
+def _button_text(locator: Locator) -> str:
+    try:
+        raw = (
+            locator.inner_text()
+            or locator.get_attribute("value")
+            or locator.get_attribute("aria-label")
+            or ""
+        )
+    except PlaywrightError:
+        return ""
+    return re.sub(r"\s+", " ", raw).strip()
 
 
 @dataclass(frozen=True)
@@ -86,8 +107,9 @@ class WorkdaySelectors:
     )
     submit_button: str = (
         '[data-automation-id="bottom-navigation-submit-button"], '
-        f"{text_starts('button', 'submit')}, "
-        'input[type="submit"][value^="Submit" i]'
+        f"{text_starts('button', 'submit|soumettre')}, "
+        'input[type="submit"][value^="Submit" i], '
+        'input[type="submit"][value^="Soumettre" i]'
     )
     sign_in_button: str = (
         '[data-automation-id="signInSubmitButton"], [data-automation-id="createAccountSubmitButton"]'
@@ -148,7 +170,12 @@ def _match_choice(options: Sequence[tuple[str, str]], target: str) -> tuple[str,
             return value, text
     # "Male" must not match "Female", nor "No" match "I do not know": whole words, one candidate only.
     whole = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)", re.IGNORECASE)
-    partial = [(value, text) for value, text in options if whole.search(text)]
+    wanted_negative = bool(_NEGATION_RE.search(wanted))
+    partial = [
+        (value, text)
+        for value, text in options
+        if whole.search(text) and (wanted_negative or not _NEGATION_RE.search(text))
+    ]
     return partial[0] if len(partial) == 1 else None
 
 
@@ -198,11 +225,18 @@ class WorkdayApplier:
             return False
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            cookies = [c for c in data.get("cookies", []) if _cookie_matches_host(c.get("domain", ""), host)]
+            if not isinstance(data, dict):
+                return False
+            raw_cookies = data.get("cookies", [])
+            cookies = [
+                c
+                for c in (raw_cookies if isinstance(raw_cookies, list) else [])
+                if isinstance(c, dict) and _cookie_matches_host(str(c.get("domain", "")), host)
+            ]
             if cookies:
                 self.context.add_cookies(cookies)
                 return True
-        except (OSError, ValueError, PlaywrightError) as exc:
+        except (OSError, ValueError, TypeError, PlaywrightError) as exc:
             print(f"  Could not load saved profile for {host}: {str(exc).splitlines()[0]}")
         return False
 
@@ -287,11 +321,18 @@ class WorkdayApplier:
             result.entered_values[name] = match[1]
             return True
         if form_field.type == "checkbox":
-            if explicit.lower() == "yes":
+            # Only tick a legal/self-ID checkbox when its own option text matches the explicit value.
+            if _match_choice([(form_field.value or "", form_field.label)], explicit) is not None:
                 locator.check()
-                result.entered_values[name] = "Checked"
+                result.entered_values[name] = form_field.label or "Checked"
             else:
-                result.manual.append(ManualItem(name, "checkbox declined by profile", form_field.required))
+                result.manual.append(
+                    ManualItem(
+                        name,
+                        "legal/self-identification checkbox - confirm yourself",
+                        form_field.required,
+                    )
+                )
             return True
         if not self._type_into(locator, explicit):
             result.manual.append(ManualItem(name, "value did not stick", form_field.required))
@@ -579,6 +620,10 @@ class WorkdayApplier:
 
             submit = self._visible(page, self.wd.submit_button)
             next_btn = self._visible(page, self.wd.next_button)
+            # Workday tenants often reuse pageFooterNextButton / bottom-navigation-next-button for Submit.
+            # Never treat a button as Next unless its visible label is on the explicit Next allowlist.
+            if next_btn is not None and not _NEXT_BUTTON_TEXT.match(_button_text(next_btn)):
+                next_btn = None
 
             if submit is not None and next_btn is None:
                 # Stop before final Submit. Never click without explicit approval.

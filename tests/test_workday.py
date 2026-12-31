@@ -71,12 +71,52 @@ def test_legal_and_eeo_questions_never_guessed():
     )
     assert profile_attestation_value("Gender", {}) is None
 
+    # Compound legal questions and foreign work-authorization countries must never auto-answer.
+    full_profile = {"work_authorized": True, "requires_sponsorship": False}
+    assert (
+        profile_attestation_value(
+            "Will you now or in the future require sponsorship for work authorization?", full_profile
+        )
+        is None
+    )
+    assert (
+        profile_attestation_value(
+            "Are you legally authorized to work in Canada without sponsorship?",
+            {"work_authorized": True, "requires_sponsorship": True},
+        )
+        is None
+    )
+    assert (
+        profile_attestation_value("Are you legally authorized to work in the United States?", full_profile)
+        is None
+    )
+
+    # All common legal and self-ID phrasings must be recognized so they are never sent to the LLM.
+    for phrasing in (
+        "Are you authorized to work in Canada?",
+        "Are you eligible to work in Canada?",
+        "Are you legally entitled to work in Canada?",
+        "Do you have a valid work permit?",
+        "Are you Hispanic or Latino?",
+        "What is your sex?",
+        "Do you identify as a person of Aboriginal descent?",
+        "Voluntary Self-Identification",
+        "Do you identify as LGBTQ2S+?",
+    ):
+        assert is_legal_or_eeo_question(phrasing), phrasing
+
 
 def test_attestation_choice_needs_one_whole_word_match():
     options = [("1", "Female (she/her)"), ("2", "Male (he/him)"), ("3", "I do not know")]
     assert _match_choice(options, "Male") == ("2", "Male (he/him)")
     assert _match_choice(options, "No") is None
     assert _match_choice([("1", "Yes, as a citizen"), ("2", "Yes, on a permit")], "Yes") is None
+    # Positive profile values must never match negated options.
+    assert _match_choice([("1", "I am not a veteran")], "veteran") is None
+    assert _match_choice([("1", "No, I am not a citizen")], "citizen") is None
+    assert _match_choice([("1", "Not male")], "male") is None
+    assert _match_choice([("1", "No, I do not have a disability")], "Yes") is None
+    assert _match_choice([("1", "Yes, I have a disability")], "Yes") == ("1", "Yes, I have a disability")
 
 
 def test_summary_handles_workday_statuses(tmp_path):
@@ -534,6 +574,80 @@ def test_workday_uploads_tailored_cover_letter(tmp_path):
         res = bot.run(dry_run=True, max_applications=5, expand="no")[0]
         assert res.status is ApplicationStatus.DRY_RUN, res.reason
         assert "letter.pdf" in res.entered_values.values()
+
+
+@pytest.mark.parametrize("auto_id", ["bottom-navigation-next-button", "pageFooterNextButton"])
+@pytest.mark.parametrize("label", ["Submit", "Soumettre"])
+def test_workday_shared_next_id_submit_button_never_bypasses_approval(tmp_path, auto_id, label):
+    review_html = (
+        f'<html><title>Review</title><body><form method="post" action="{WD_BASE}/submitted">'
+        f'<button data-automation-id="{auto_id}" type="submit">{label}</button>'
+        "</form></body></html>"
+    )
+
+    # Dry run, auto policy, phone Skip, and terminal No must all produce 0 submits.
+    for mode in ("dry", "auto", "phone_skip", "terminal_no"):
+        wd = WorkdayPortal()
+        wd.review = review_html
+        tg = FakeTelegram(answer="skip")
+        with _make_bot(tmp_path / f"{auto_id}-{label}-{mode}", wd, PROFILE, tg) as bot:
+            if mode == "auto":
+                bot.approver = auto_approve
+            elif mode == "terminal_no":
+                bot.approver = None
+                bot.confirm = lambda _: False
+            res = bot.run(dry_run=(mode == "dry"), max_applications=5, expand="no")[0]
+            assert wd.submitted == [], f"{mode} submitted with {auto_id}/{label}: {res.status} {res.reason}"
+            if mode == "dry":
+                assert res.status is ApplicationStatus.DRY_RUN
+            elif mode == "auto":
+                assert res.status is ApplicationStatus.NEEDS_YOU
+            else:
+                assert res.status is ApplicationStatus.SKIPPED_BY_USER
+
+
+def test_workday_legal_questions_never_call_llm_and_checkboxes_do_not_contradict(tmp_path):
+    class FailOnLegalLLM(FakeLLM):
+        def query(self, system_prompt: str, user_input: str, timeout: float = 30) -> str:
+            if "UNSURE" in system_prompt:
+                raise AssertionError(f"LLM must never answer legal/EEO radios: {user_input}")
+            return super().query(system_prompt, user_input, timeout)
+
+    wd = WorkdayPortal()
+    wd.step2_extra = (
+        "<fieldset><legend>Are you Hispanic or Latino?</legend>"
+        '<label><input type="radio" name="hisp" value="y" required> Yes</label>'
+        '<label><input type="radio" name="hisp" value="n" required> No</label></fieldset>'
+    )
+    with _make_bot(tmp_path / "eeo", wd, PROFILE, FakeTelegram(answer="approve")) as bot:
+        bot.answerer = ScreeningAnswerer(FailOnLegalLLM(), "Python resume", PROFILE)
+        res = bot.run(dry_run=True, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.NEEDS_YOU
+        assert "Hispanic" in res.reason
+        assert wd.submitted == []
+
+    # Contradictory disability checkboxes with disability_status=True must only tick Yes, never No.
+    wd2 = WorkdayPortal()
+    wd2.step2_extra = (
+        '<label><input type="checkbox" name="d1"> Yes, I have a disability</label>'
+        '<label><input type="checkbox" name="d2"> No, I do not have a disability</label>'
+    )
+    profile_dis = {**PROFILE, "disability_status": True}
+    with _make_bot(tmp_path / "checkbox", wd2, profile_dis, FakeTelegram(answer="approve")) as bot2:
+        res2 = bot2.run(dry_run=True, max_applications=5, expand="no")[0]
+        assert res2.status is ApplicationStatus.DRY_RUN, res2.reason
+        assert wd2.step2_posts and "d1=on" in wd2.step2_posts[0]
+        assert "d2=on" not in wd2.step2_posts[0]
+
+
+def test_workday_corrupt_saved_profile_does_not_abort_run(tmp_path):
+    wd = WorkdayPortal()
+    profile_file = tmp_path / "browser_profiles" / WD_HOST / "storage_state.json"
+    profile_file.parent.mkdir(parents=True, exist_ok=True)
+    profile_file.write_text("[]", encoding="utf-8")
+    with _make_bot(tmp_path, wd, PROFILE, FakeTelegram()) as bot:
+        res = bot.run(dry_run=True, max_applications=5, expand="no")[0]
+        assert res.status is ApplicationStatus.DRY_RUN, res.reason
 
 
 @pytest.mark.skip(reason="Needs a live employer Workday tenant to verify real Workday widget DOM selectors")
