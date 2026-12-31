@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Ordered most-specific first: the first alias contained in a label wins.
 _FIELD_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -126,13 +126,16 @@ _BOARD_PARENT_SEGMENTS = frozenset({"job-board", "jobboard", "boards"})
 _CAREER_HOST_PREFIXES = ("careers.", "jobs.", "boards.", "apply.")
 _WINTER_2027_TITLE = re.compile(r"\bwinter\s+2027\b", re.IGNORECASE)
 WINTER_2027_REASON = "Winter 2027 posting: outside the Summer 2027, Fall 2027 and Winter 2028 terms"
+# A fragment made only of these ("job-search", "job-search-results") names the board; a longer slug
+# that merely starts with one ("job/search-engineer") names a job.
+_BOARD_WORD = r"(?:list|board|search|opening|posting|result|alert|categor|filter|section|opportunit)[^\W_]*"
 # Fragments that name one posting ("job-123", "/job/123", "12345"), unlike "top" or "job-openings".
 _JOB_FRAGMENT = re.compile(
     r"^[!/]*\d+$"
     r"|(?:^|[!/?&_-])(?:job|posting|position|role|opening|career|vacancy|req(?:uisition)?|(?:gh_)?jid)s?"
     r"(?:[-_]?id)?(?:\d|[-_/=:]+"
-    r"(?!(?:(?:list|board|search|opening|posting|result|alert|categor|filter|section|opportunit)\w*"
-    r"|(?:not[-_]?found|all|home|index|overview|error)(?![\w-])))\w)",
+    rf"(?!(?:{_BOARD_WORD}(?:[-_]{_BOARD_WORD})*"
+    r"|not[-_]?found|all|home|index|overview|error)(?![\w-]))\w)",
     re.IGNORECASE,
 )
 # Degree abbreviations stay case-sensitive: "ms", "ma" and "be" are also ordinary words.
@@ -304,6 +307,16 @@ def _normalize_host(netloc: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+def split_url(url: str) -> SplitResult | None:
+    """urlsplit that returns None for a malformed host or port instead of raising."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # urlsplit accepts a bad port; only reading it raises
+    except ValueError:
+        return None
+    return parts
+
+
 def _page_identity(url: str) -> tuple[str, str, str]:
     """Host, path and query of a URL, ignoring scheme, "www." and fragment."""
     parts = urlsplit(canonical_href(url))
@@ -314,10 +327,10 @@ def is_job_board_root_redirect(requested_url: str, final_url: str) -> bool:
     """True when opening a posting URL redirected to a company's job-board root."""
     if not requested_url or not final_url:
         return False
-    if _page_identity(requested_url) == _page_identity(final_url):
+    req = split_url(requested_url)
+    fin = split_url(final_url)
+    if req is None or fin is None or _page_identity(requested_url) == _page_identity(final_url):
         return False
-    req = urlsplit(requested_url)
-    fin = urlsplit(final_url)
     if fin.scheme.lower() not in ("http", "https"):
         return False
     fin_query_keys = {k.lower() for k, _ in parse_qsl(fin.query, keep_blank_values=True)}
@@ -363,10 +376,26 @@ _WORK_AUTH_COUNTRY = (
     r"(?:canada|united\s+states|u\.s\.a?\.?|usa|us|united\s+kingdom|u\.k\.?|uk"
     r"|european\s+union|eu|ireland|australia|germany|france|mexico|india|china|japan)"
 )
+_SCHEDULE_AFTER_WORK = (
+    r"(?:(?:on\s+)?(?:overtime|weekends?|shifts?|evenings?|nights?|holidays?)"
+    r"|(?:night|evening|weekend|rotating)\s+shifts?|full[- ]?time|part[- ]?time|\d+\s+hours?)"
+)
+_AUTH_SCHEDULE_AFTER_WORK = (
+    r"(?:(?:on\s+)?(?:overtime|weekends?|shifts?|evenings?|nights?|holidays?)"
+    r"|(?:night|evening|weekend|rotating)\s+shifts?)"
+)
+_SCHEDULE_ONLY_QUESTION = re.compile(
+    rf"\s*are\s+you\s+(?:authori[sz]ed\s+to\s+work\s+{_AUTH_SCHEDULE_AFTER_WORK}"
+    rf"|eligible\s+to\s+work\s+{_SCHEDULE_AFTER_WORK}(?:\s+per\s+week)?)\s*[?.:*]*\s*",
+    re.IGNORECASE,
+)
+_WITHOUT_RE = re.compile(r"\b(?:without|sans)\b", re.IGNORECASE)
 _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"\b(?:work\s+permit|study\s+permit|permis\s+de\s+travail|visa\s+status)\b",
+            r"\b(?:work\s+permit|study\s+permit|permis\s+de\s+travail"
+            r"|permis\s+d['\u2019][ée]tudes|(?:visa|immigration)\s+status"
+            r"|statut\s+d['\u2019]immigration)\b",
             re.IGNORECASE,
         ),
         "work_permit_status",
@@ -375,10 +404,13 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"\b(?:legally\s+(?:authori[sz]\w*|eligib\w*|entitled|permitted|allowed|able)\s+to\s+work"
             r"|can\s+you\s+legally\s+work|authori[sz]\w*\s+to\s+work|eligib\w*\s+to\s+work"
-            rf"|(?:entitled|permitted|allowed|able)\s+to\s+(?:legally\s+)?work\s+in\s+(?:the\s+)?{_WORK_AUTH_COUNTRY}"
-            r"|(?:legal\s+)?right\s+to\s+work|(?:work|employment)\s+authori[sz]\w*"
+            rf"|(?:entitled|permitted|allowed|able)\s+to\s+"
+            rf"(?:legally\s+)?work(?:\s+{_SCHEDULE_AFTER_WORK})?\s+in\s+(?:the\s+)?{_WORK_AUTH_COUNTRY}"
+            r"|(?:legal\s+)?right\s+to\s+work|legal\s+status(?:\s+required)?\s+to\s+work"
+            r"|(?:work|employment)\s+authori[sz]\w*|autorisation\s+de\s+travail"
+            r"|pouvez-vous\s+(?:l[ée]galement\s+travailler|travailler\s+l[ée]galement)"
             r"|autoris[ée](?:\(e\)|e)?s?\s+[àa]\s+travailler|droit\s+(?:l[ée]gal\s+)?de\s+travailler"
-            r"|admissible\s+[àa]\s+travailler)\b",
+            r"|statut\s+l[ée]gal(?:\s+requis)?\s+pour\s+travailler|admissible\s+[àa]\s+travailler)(?!\w)",
             re.IGNORECASE,
         ),
         "work_authorized",
@@ -391,31 +423,62 @@ _LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "requires_sponsorship",
     ),
     (
-        re.compile(r"\b(?:citizenship|citizen|permanent\s+resident)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:citizenship|citizen|permanent\s+resident"
+            r"|citoyen(?:ne|net[ée])?s?|r[ée]sident(?:e|\(e\))?s?\s+permanent(?:e|\(e\))?s?)\b",
+            re.IGNORECASE,
+        ),
         "citizenship",
     ),
     (
-        re.compile(r"\b(?:gender|pronouns?|sex|transgender)\b", re.IGNORECASE),
+        re.compile(
+            r"(?:^\s*genre(?:\s*\([^)]*\))?\s*[:*?]*\s*$"
+            r"|\b(?:gender|(?:identit[ée]|expression)\s+de\s+genre"
+            r"|votre\s+genre(?!\s+d(?:e\b|['\u2019]))"
+            r"|quel\s+genre\s+vous\s+identifi\w*"
+            r"|pronouns?|sex|sexe|transgender|transgenre|non[- ]?binaire)\b)",
+            re.IGNORECASE,
+        ),
         "gender",
     ),
     (
         re.compile(
-            r"\b(?:race|racializ\w*|ethnic(?:ity|\s+origin)|hispanic|latino|latina|latinx"
-            r"|visible\s+minority|indigenous|aboriginal|first\s+nations|m[ée]tis|inuit)\b",
+            r"\b(?:race|racializ\w*|personne\s+racis[ée]e|ethnic(?:ity|\s+origin)|origines?\s+[ée]thniques?"
+            r"|hispanic|latino|latina|latinx|visible\s+minorit(?:y|ies)|minorit[ée]s?\s+visibles?"
+            r"|indigenous|aboriginal|autochtones?|first\s+nations|premi[èe]res\s+nations|m[ée]tis|inuit)\b",
             re.IGNORECASE,
         ),
         "ethnicity",
     ),
     (
-        re.compile(r"\b(?:veteran|military\s+status)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:veteran|v[ée]t[ée]rans?|anciens?\s+combattants?"
+            r"|anciennes?\s+combattantes?|military\s+status)\b",
+            re.IGNORECASE,
+        ),
         "veteran_status",
     ),
     (
-        re.compile(r"\b(?:disabilit(?:y|ies))\b", re.IGNORECASE),
+        re.compile(r"\b(?:disabilit(?:y|ies)|handicaps?|handicap[ée]e?s?|incapacit[ée]s?)\b", re.IGNORECASE),
         "disability_status",
     ),
     (
-        re.compile(r"\b(?:sexual\s+orientation|lgbtq\w*|self[- ]?identif\w*|eeo|equal\s+employment)\b", re.I),
+        re.compile(
+            r"\b(?:(?:(?:self[- ]?)?identify\s+as|consider\s+yourself|are\s+you)\s+(?:a\s+)?"
+            r"(?:cisgender\s+)?(?:woman|man|non[- ]?binary|female|male|two[- ]?spirit)"
+            r"|[êe]tes-vous\s+une?\s+(?:femme|homme)"
+            r"|(?:identifi\w*(?:-vous)?\s+comme(?:\s+[ée]tant)?|en\s+tant\s+que)\s+(?:une?\s+)?(?:femme|homme))\b",
+            re.IGNORECASE,
+        ),
+        "specific_identity",
+    ),
+    (
+        re.compile(
+            r"\b(?:sexual\s+orientation|orientation\s+sexuelle|lgbtq\w*"
+            r"|self[- ]?identif\w*|auto[- ]?identif\w*"
+            r"|eeo|equal\s+employment|[ée]quit[ée]\s+en\s+mati[èe]re\s+d['\u2019]emploi)\b",
+            re.IGNORECASE,
+        ),
         "self_identification",
     ),
 )
@@ -451,6 +514,8 @@ _NAMED_NON_CANADA_PLACE_RE = re.compile(
 
 def is_legal_or_eeo_question(question: str) -> bool:
     """True for legal attestations (work auth, sponsorship, citizenship) or EEO/demographic questions."""
+    if _SCHEDULE_ONLY_QUESTION.fullmatch(question):
+        return False
     return any(pattern.search(question) for pattern, _ in _LEGAL_EEO_PATTERNS)
 
 
@@ -464,13 +529,17 @@ def _mentions_non_canada_country(question: str) -> bool:
 
 def profile_attestation_value(question: str, profile: Mapping) -> str | None:
     """Explicit value from profile.json for a legal/EEO question, or None (never guessed)."""
+    if _SCHEDULE_ONLY_QUESTION.fullmatch(question):
+        return None
     matched_keys = [key for pattern, key in _LEGAL_EEO_PATTERNS if pattern.search(question)]
     if len(matched_keys) > 1 and "self_identification" in matched_keys:
         matched_keys = [key for key in matched_keys if key != "self_identification"]
     if len(matched_keys) != 1:
         return None
     key = matched_keys[0]
-    if key == "work_permit_status":
+    if key in ("work_permit_status", "specific_identity"):
+        return None
+    if key == "requires_sponsorship" and _WITHOUT_RE.search(question):
         return None
     if key == "work_authorized":
         norm_q = question.replace("\u2019", "'")
@@ -551,7 +620,9 @@ def canonical_href(href: str) -> str:
     href = href.strip()
     if not href or href.startswith(("#", "javascript:")) or href == "about:blank":
         return ""
-    parts = urlsplit(href)
+    parts = split_url(href)
+    if parts is None:
+        return ""
     path = _JSESSIONID.sub("", parts.path)
     path = path.rstrip("/") or ("/" if path else "")
     params = parse_qsl(parts.query, keep_blank_values=True)

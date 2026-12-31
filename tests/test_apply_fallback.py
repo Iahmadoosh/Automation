@@ -319,3 +319,31 @@ def test_element_cap_keeps_apply_inside_iframe(page: Page):
     frame = frame_by_idx[first.index]
     frame.locator(f'[data-coop-apply-idx="{first.index}"]').click()
     assert frame != page.main_frame and frame.evaluate("window.applied") is True
+
+
+MALFORMED_URLS = (
+    "http://[company-site]/apply",
+    "http://example.com:bad/apply",
+    "http://example.com:99999/apply",
+)
+
+
+@pytest.mark.parametrize("href", MALFORMED_URLS)
+def test_apply_link_with_malformed_href_is_rejected_without_raising(href: str):
+    link = ClickableElement(0, "a", "", "Apply now", href, True, False)
+
+    picked, reason = validate_apply_pick(0, [link])
+    result = pick_apply_element(MockLLM('{"index": 0}'), [link])
+
+    assert picked is None
+    assert "navigation link" in reason
+    assert result.element is None
+    assert "navigation link" in result.reason
+
+
+@pytest.mark.parametrize("url", MALFORMED_URLS)
+def test_classify_post_click_tolerates_malformed_urls(url: str):
+    assert _classify(after_url=url) == "no_application_form"
+    assert _classify(after_url=url, has_form=True) == "form"
+    assert _classify(after_url=url, heading="Sign in") == "needs_you"
+    assert _classify(before_url=url, after_url="https://external-ats.example/apply/1") == "needs_you"

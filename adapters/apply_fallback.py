@@ -17,6 +17,7 @@ import requests
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Frame, Page
 
+from adapters.coop_parsing import split_url
 from engine.llm import LLMClient, extract_json
 
 logger = logging.getLogger(__name__)
@@ -239,7 +240,8 @@ class ApplyPickResult:
 
 
 def _normalize_host(url: str) -> str:
-    host = urlsplit(url).netloc.split("@")[-1].split(":")[0].lower()
+    parts = split_url(url)
+    host = parts.netloc.split("@")[-1].split(":")[0].lower() if parts else ""
     return host[4:] if host.startswith("www.") else host
 
 
@@ -253,7 +255,9 @@ def _is_navigation_link(element: ClickableElement) -> bool:
         return True
     if lowered.startswith(("#", "javascript:")):
         return False
-    parts = urlsplit(element.href)
+    parts = split_url(element.href)
+    if parts is None:
+        return True
     query_keys = {k.lower() for k, _ in parse_qsl(parts.query, keep_blank_values=True)}
     if query_keys & _APPLY_QUERY_KEYS:
         return False
@@ -384,7 +388,7 @@ def is_signin_page(
     has_apply_control: bool = False,
 ) -> bool:
     """True when a page asks to sign in. Weak evidence never overrides a form or Apply control."""
-    parts = urlsplit(url)
+    parts = split_url(url) or urlsplit("")
     if (
         is_sso
         or has_password_input
@@ -424,7 +428,11 @@ def classify_post_click(
         return "needs_you", SIGNIN_REASON
     if has_form:
         return "form", ""
-    after_scheme = urlsplit(after_url).scheme.lower()
-    if after_scheme in ("http", "https") and _normalize_host(before_url) != _normalize_host(after_url):
+    after = split_url(after_url)
+    if (
+        after
+        and after.scheme.lower() in ("http", "https")
+        and _normalize_host(before_url) != _normalize_host(after_url)
+    ):
         return "needs_you", f"external application page opened ({after_url})"
     return "no_application_form", ""

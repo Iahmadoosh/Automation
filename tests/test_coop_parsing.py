@@ -17,12 +17,14 @@ from adapters.coop_parsing import (
     group_by_location,
     group_radios,
     is_job_board_root_redirect,
+    is_legal_or_eeo_question,
     is_winter_2027_title,
     map_posting,
     match_options,
     parse_card,
     parse_limits,
     plan_field,
+    profile_attestation_value,
     requires_doctoral_enrolment,
     unreadable_posting_reason,
 )
@@ -560,3 +562,196 @@ def test_closed_posting_reason_and_board_root_redirect():
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[company-site]/job/1",
+        "http://example.com:bad/job/1",
+        "http://example.com:99999/job/1",
+    ],
+)
+def test_malformed_urls_never_raise(url: str):
+    card = parse_card({"linkText": "Dev", "href": url, "text": "Dev\nOrganization: Ciena"})
+
+    assert canonical_href(url) == ""
+    assert card.key == card.legacy_key
+    for requested, final in ((url, "https://acme.com/careers"), ("https://acme.com/jobs/1", url), (url, url)):
+        assert not is_job_board_root_redirect(requested, final)
+        assert closed_posting_reason(requested, final, "Build Python tools.") is None
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "/job/search-engineer",
+        "/job/listing-analyst",
+        "/job/filter-developer",
+        "/job/filter-engineer",
+        "/job/results-scientist",
+        "/job/all-source-analyst",
+        "/job/search-results-engineer",
+        "/job/search_engineer",
+    ],
+)
+def test_job_slug_starting_with_a_board_word_is_not_closed(fragment: str):
+    final = f"https://acme.com/careers#{fragment}"
+
+    assert not is_job_board_root_redirect("https://acme.com/jobs/123", final)
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "job-search",
+        "job-list",
+        "job-listings",
+        "job-board",
+        "job-search-results",
+        "job-posting-list",
+        "/job/search?page=2",
+        "/job/search/",
+    ],
+)
+def test_board_word_fragment_is_still_closed(fragment: str):
+    final = f"https://acme.com/careers#{fragment}"
+
+    assert is_job_board_root_redirect("https://acme.com/jobs/123", final)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Avez-vous un handicap?",
+        "Avez-vous des handicaps?",
+        "Êtes-vous une personne handicapée?",
+        "Avez-vous des incapacités?",
+        "Êtes-vous citoyen canadien ou résident permanent?",
+        "Êtes-vous citoyenne canadienne?",
+        "Do you have legal status to work in Canada?",
+        "Do you have the legal status required to work in Canada?",
+        "Avez-vous le statut légal pour travailler au Canada?",
+        "Avez-vous le statut légal requis pour travailler au Canada?",
+        "Avez-vous une autorisation de travail au Canada?",
+        "Pouvez-vous légalement travailler au Canada?",
+        "What is your immigration status?",
+        "Do you identify as a woman?",
+        "Do you self-identify as a woman?",
+        "Are you a woman?",
+        "Êtes-vous une femme?",
+        "Do you identify as a non-binary person?",
+        "Vous identifiez-vous comme une femme?",
+        "Vous identifiez-vous en tant que femme?",
+        "Genre",
+        "Genre (facultatif)",
+        "Genre (Homme/Femme)",
+        "Quel est votre genre?",
+        "Identité de genre",
+        "Expression de genre",
+        "À quel genre vous identifiez-vous?",
+        "Pouvez-vous travailler légalement au Canada?",
+        "Do you identify as a cisgender woman?",
+        "Do you consider yourself a woman?",
+        "Vous identifiez-vous comme étant une femme?",
+        "Are you authorized to work full-time?",
+        "Are you authorized to work 40 hours per week in Canada?",
+        "Are you eligible to work 40 hours per week in Canada?",
+        "Are you authorized to work full-time for any employer in Canada?",
+        "Are you eligible to work part-time or full-time in Canada?",
+        "Are you eligible to work full-time in Ontario?",
+        "Are you authorized to work full-time in Toronto?",
+        "Appartenez-vous à une minorité visible?",
+        "Faites-vous partie des minorités visibles?",
+        "Êtes-vous autochtone?",
+        "Appartenez-vous aux peuples autochtones?",
+        "Quelles sont vos origines ethniques?",
+        "Êtes-vous un ancien combattant?",
+        "Faites-vous partie des anciens combattants?",
+        "Auto-identification volontaire",
+        "Are you able to work in the U.S.?",
+        "Are you eligible to work shifts in Canada?",
+    ],
+)
+def test_french_and_english_legal_and_eeo_questions_are_detected(question: str):
+    assert is_legal_or_eeo_question(question), question
+
+
+def test_identify_as_woman_and_legal_status_do_not_guess_from_profile():
+    profile = {
+        "work_authorized": True,
+        "eeo": {"gender": "Man", "self_identification": "Yes"},
+    }
+    for question in (
+        "Do you identify as a woman?",
+        "Do you self-identify as a woman?",
+        "Do you identify as a man?",
+        "Are you a woman?",
+        "Êtes-vous une femme?",
+        "Vous identifiez-vous comme une femme?",
+        "Do you have legal status to work in Canada?",
+        "What is your immigration status?",
+    ):
+        assert is_legal_or_eeo_question(question), question
+        assert profile_attestation_value(question, profile) is None, question
+    assert profile_attestation_value("Quel est votre genre?", profile) == "Man"
+    assert profile_attestation_value("Voluntary Self-Identification", profile) == "Yes"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Quel genre de projets vous intéresse?",
+        "Quel genre de poste recherchez-vous?",
+        "Quel est votre genre de projet idéal?",
+        "Quel est votre genre de musique préféré?",
+        "What genre of games do you like to build?",
+    ],
+)
+def test_french_genre_meaning_kind_is_not_gender(question: str):
+    assert not is_legal_or_eeo_question(question), question
+    assert profile_attestation_value(question, {"eeo": {"gender": "Man"}}) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Are you authorized to work full-time without sponsorship?",
+        "Are you authorized to work full-time without visa sponsorship?",
+        "Are you authorized to work full-time for any employer in Canada without sponsorship?",
+        "Are you authorized to work 40 hours per week in Canada without sponsorship?",
+        "Are you eligible to work full-time in Ontario without sponsorship?",
+        "Without sponsorship, are you eligible to work full-time?",
+        "Without visa sponsorship, are you eligible to work full-time?",
+        "Without requiring sponsorship, are you eligible to work 40 hours per week?",
+        "Without sponsorship, are you authorized to work overtime?",
+        "Are you a citizen, permanent resident or otherwise eligible to work full-time?",
+        "Are you able to work full-time without sponsorship?",
+    ],
+)
+def test_compound_schedule_and_sponsorship_questions_return_none(question: str):
+    profile = {
+        "work_authorized": True,
+        "requires_sponsorship": False,
+        "citizenship": "Canadian citizen",
+    }
+    assert is_legal_or_eeo_question(question), question
+    assert profile_attestation_value(question, profile) is None, question
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Are you eligible to work overtime?",
+        "Are you eligible to work weekends?",
+        "Are you eligible to work on weekends?",
+        "Are you eligible to work shifts?",
+        "Are you eligible to work night shifts?",
+        "Are you eligible to work rotating shifts?",
+        "Are you eligible to work full-time?",
+        "Are you eligible to work 40 hours per week?",
+        "Are you authorized to work overtime?",
+    ],
+)
+def test_schedule_eligibility_is_not_legal_work_authorization(question: str):
+    assert not is_legal_or_eeo_question(question), question
