@@ -13,10 +13,10 @@ Integration branch: `integration/v1` (never push to or merge into `main`)
 ### Milestone 1: Fix the application flow
 | Task | Scope | Owned Files | Status | Branch / Commit | Verification |
 | --- | --- | --- | --- | --- | --- |
-| M1-A | Items 1-4: Nested button/link selectors (apply/next/submit), employer SSO -> `needs_you` (real IndEX SSO still raises), fixed-rule sign-in detection incl. email-only, prioritized 50-element cap | `adapters/coop_selectors.py`, `adapters/uottawa_coop.py`, `adapters/apply_fallback.py`, `tests/test_apply_fallback.py`, `tests/test_coop_flow.py` | Pending launch | — | — |
-| M1-B1 | Items 5-6 (pure parsing): Doctoral/graduate eligibility gate (titles, optional/multi-degree, PhD/Master's vs undergrad, ambiguous=keep) & closed-posting redirect fixes (fragments, http->https, www-only) | `adapters/coop_parsing.py`, `tests/test_coop_parsing.py` | Pending launch | — | — |
+| M1-A | Items 1-4: Nested button/link selectors (apply/next/submit), employer SSO -> `needs_you` (real IndEX SSO still raises), fixed-rule sign-in detection incl. email-only, prioritized 50-element cap | `adapters/coop_selectors.py`, `adapters/uottawa_coop.py`, `adapters/apply_fallback.py`, `tests/test_apply_fallback.py`, `tests/test_coop_flow.py` | In review | `t3/milestone-1-apply-fixes` (`9dba84e`) | 83/83 scoped passed (writer); awaiting review |
+| M1-B1 | Items 5-6 (pure parsing): Doctoral/graduate eligibility gate (titles, optional/multi-degree, PhD/Master's vs undergrad, ambiguous=keep) & closed-posting redirect fixes (fragments, http->https, www-only) | `adapters/coop_parsing.py`, `tests/test_coop_parsing.py` | In re-review | `t3/coop-eligibility-closed-redirect` (`4f5da6d`) | 203/203 scoped passed; awaiting re-review |
 | M1-B2 | Items 5-6 (wiring after M1-A merges): Wire title + graduate eligibility gate into `adapters/uottawa_coop.py` + flow tests | `adapters/uottawa_coop.py`, `tests/test_coop_flow.py` | Blocked on M1-A & M1-B1 | — | — |
-| M1-C | Item 7: Fit scoring — preserve Qualifications/Requirements when truncating to 3,500 chars; systems/distributed systems/compilers/ML infra = CS (analog/circuit/PCB/mechanical stay non-CS); include education_level in student profile block; keep threshold & temperature | `engine/fit.py`, `tests/test_fit.py` | Pending launch | — | — |
+| M1-C | Item 7: Fit scoring — preserve Qualifications/Requirements when truncating to 3,500 chars; systems/distributed systems/compilers/ML infra = CS (analog/circuit/PCB/mechanical stay non-CS); include education_level in student profile block; keep threshold & temperature | `engine/fit.py`, `tests/test_fit.py` | **Merged & Verified** | `t3/fit-scoring-milestone-1c` -> `09df98a` | `pytest -rs`: 262 passed, 0 skipped (exit 0); `ruff check .`: exit 0; `ruff format --check .`: exit 0 |
 
 ### Milestone 2: Workday (`feat/workday-prefill`)
 | Task | Scope | Status | Branch / Commit | Verification |
@@ -38,5 +38,8 @@ Integration branch: `integration/v1` (never push to or merge into `main`)
 - **Milestone 1 parallelization**: Split Group B into `M1-B1` (pure parsing in `adapters/coop_parsing.py` + `tests/test_coop_parsing.py`, runs in parallel with M1-A and M1-C with zero file overlap) and `M1-B2` (`adapters/uottawa_coop.py` + `tests/test_coop_flow.py` wiring after M1-A merges) to maximize safe parallelism while avoiding conflicts on `adapters/uottawa_coop.py`.
 - **Python toolchain**: Use repository `.venv\Scripts\{python,pytest,ruff}.exe` (Python 3.14.6, pytest 9.1.1, ruff 0.17.1) because system Python 3.12 lacks project dev dependencies.
 
+- **Squash-merging subagent branches**: Squash-merge approved branches onto `integration/v1` with clean commit messages free of AI model names or `Co-Authored-By` trailers (enforces HARD RULE).
+- **M1-C heading ranking tie-breaker**: Accepted the minor trade-off noted in M1-C final review (two equal-rank headings where an early bare `Requirements` is followed by a long late bare heading) to keep `_truncate_description` simple and deterministic.
+
 ## Open Problems
-- None yet.
+- Existing test `tests/test_coop_flow.py::test_sign_in_redirect_after_submit_is_unconfirmed_and_not_recorded` uses a 302 redirect to `login.microsoftonline.com` which Playwright does not intercept via `context.route`, causing a real network attempt; plan to replace with a local intercepted redirect in Milestone 3 (or earlier if it flakes).
