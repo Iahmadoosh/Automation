@@ -49,9 +49,12 @@ MAX_FILL_PASSES = 3
 
 _WORKDAY_HOST = re.compile(r"(?:^|\.)(?:myworkdayjobs|myworkdaysite|myworkday|workday)\.com$", re.IGNORECASE)
 _CAPTCHA_RE = re.compile(
-    r"\b(?:captcha|verify you are human|just a moment|checking your browser|recaptcha|hcaptcha|turnstile)\b",
+    r"\b(?:captcha|verify you are human|not a robot|just a moment|"
+    r"checking your browser|recaptcha|hcaptcha|turnstile)\b",
     re.IGNORECASE,
 )
+# Legal footer of sites running invisible reCAPTCHA: nothing to solve, so not a challenge.
+_RECAPTCHA_NOTICE_RE = re.compile(r"\b(?:protected\s+by|protégée?\s+par)\s+recaptcha\b", re.IGNORECASE)
 _EMAIL_VERIFY_RE = re.compile(
     r"\b(?:verify your email|email verification|verification code|enter the code sent|one-time passcode)\b",
     re.IGNORECASE,
@@ -60,6 +63,30 @@ _SIGN_IN_RE = re.compile(
     r"\b(?:sign in|log in|create account|create an account|sign in to apply|already have an account)\b",
     re.IGNORECASE,
 )
+# Explicit sign-in/account-creation gate copy that never appears in an application progress bar.
+_STRONG_SIGN_IN_RE = re.compile(
+    r"\b(?:"
+    r"(?:sign|log)[\s-]+in\s+(?:to\s+(?:apply|continue|your\s+account)"
+    r"|with\s+(?:google|apple|microsoft|linkedin|sso|okta|github|facebook|single\s+sign[- ]?on)\b)"
+    r"|create\s+(?:an?\s+)?account\s+to\s+(?:apply|continue)"
+    r"|(?:sign|log)[\s-]+in\s+or\s+create\s+(?:an?\s+)?account"
+    r")\b",
+    re.IGNORECASE,
+)
+_SIGN_IN_HEADING_RE = re.compile(
+    r"^(?:please\s+)?(?:"
+    r"(?:sign|log)[\s-]?in(?:\s+(?:to\s+(?:apply|continue|your\s+account)|with\b.*|or\b.*))?"
+    r"|create\s+(?:(?:an?|your|my)\s+)?(?:\w+\s+){0,2}account"
+    r"(?:\s*(?:/\s*sign[\s-]?in|\s+(?:to\s+(?:apply|continue)|or\b.*)))?"
+    r"|register(?:\s+(?:to\s+apply|now))?|sign[\s-]+up(?:\s+(?:to\s+apply|now))?"
+    r"|new\s+user\s+registration"
+    r"|connexion|connectez-vous\b.*|se\s+connecter\b.*"
+    r"|cr[eé]er\s+un\s+compte\b.*"
+    r")[\s.:!-]*$",
+    re.IGNORECASE,
+)
+# Workday wizard progress bar step (harmless when form controls exist).
+_HARMLESS_FORM_AUTH_RE = re.compile(r"\bcreate\s+account\s*/\s*sign\s+in\b", re.IGNORECASE)
 _SESSION_EXPIRED_RE = re.compile(
     r"\b(?:session (?:has )?expired|session timed out|you have been signed out)\b",
     re.IGNORECASE,
@@ -75,6 +102,7 @@ _NEGATION_RE = re.compile(
     r"(?:\b(?:not|no|never|don't|do\s+not|prefer\s+not|decline|none|without|neither)\b|n't\b|\bnon[-\s])",
     re.IGNORECASE,
 )
+_PLACEHOLDER_OPTION_RE = re.compile(r"^(?:no\s+selection|none\s+selected|select\b|-+)", re.IGNORECASE)
 _ATOMIC_CLICK_NEXT_JS = r"""
 (el, pattern) => {
   if (!el || !el.isConnected) return 'stale';
@@ -88,6 +116,48 @@ _ATOMIC_CLICK_NEXT_JS = r"""
   if (!new RegExp(pattern, 'i').test(text)) return 'not_next';
   el.click();
   return 'clicked';
+}
+"""
+
+_PAGE_CONTROLS_JS = r"""
+() => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const inChrome = el => {
+    const chrome = el.closest(
+      'nav, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]');
+    return !!chrome && !chrome.closest('main, [role="main"], article, section, form');
+  };
+  const inProgress = el => !!el.closest('[role="progressbar"], [aria-label*="progress" i]');
+  const names = el => [el.name, el.id, el.autocomplete, el.placeholder, el.getAttribute('aria-label'),
+    ...Array.from(el.labels || []).map(l => l.innerText)].join(' ');
+  const appFields = Array.from(
+    document.querySelectorAll('input, textarea, select, [contenteditable="true"]')
+  );
+  const appField = appFields.some(
+    el => !['hidden', 'submit', 'button', 'image', 'reset', 'search', 'password'].includes(el.type)
+      && (visible(el) || el.type === 'file') && !inChrome(el)
+      && !(el.type === 'checkbox' && /remember\s+me|keep\s+me\s+signed\s+in/i.test(names(el)))
+      && !/(?<!re)search|keyword/i.test(names(el))
+      && !(el.tagName === 'SELECT' && /lang|locale/i.test(names(el))));
+  const signinBtnRe = new RegExp(
+    '^(?:(?:sign|log)[\\s-]?in(?:\\s+with\\b.*)?|create\\s+(?:(?:an?|my|your)\\s+)?account'
+    + '|register|sign\\s+up|connexion|se\\s+connecter|cr[e\\u00e9]er\\s+un\\s+compte)$',
+    'i'
+  );
+  const signinOauthRe = /^(?:sign|log)[\s-]?in\s+with\b/i;
+  const signinButton = Array.from(document.querySelectorAll(
+    'button, input[type="submit"], input[type="button"], [role="button"], a'
+  )).some(el => {
+    if (!visible(el) || inChrome(el) || inProgress(el)) return false;
+    const text = clean(el.innerText || el.value || el.getAttribute('aria-label'));
+    return el.tagName === 'A' ? signinOauthRe.test(text) : signinBtnRe.test(text);
+  });
+  const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]'))
+    .filter(el => visible(el) && !inChrome(el) && !inProgress(el))
+    .map(el => clean(el.innerText))
+    .filter(Boolean);
+  return { appField, signinButton, headings };
 }
 """
 
@@ -130,6 +200,14 @@ class WorkdaySelectors:
     sign_in_button: str = (
         '[data-automation-id="signInSubmitButton"], [data-automation-id="createAccountSubmitButton"]'
     )
+    # A g-recaptcha <button> is Google's invisible mode; its challenge, if any, opens in a bframe iframe.
+    captcha_widget: str = (
+        'iframe[src*="recaptcha" i][src*="bframe" i], iframe[title*="recaptcha challenge" i], '
+        'iframe[src*="recaptcha" i][src*="anchor" i]:not([src*="size=invisible" i]), '
+        'iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], '
+        '[class*="g-recaptcha"]:not([data-size="invisible"], button, input), '
+        '[class*="h-captcha"], [class*="cf-turnstile"]'
+    )
 
 
 def is_external_host(url: str, portal_hosts: Sequence[str], login_hosts: Sequence[str] = ()) -> bool:
@@ -148,21 +226,46 @@ def is_workday_url(url: str) -> bool:
     return bool(_WORKDAY_HOST.search(host))
 
 
+def _is_sign_in_heading(text: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    if not cleaned:
+        return False
+    primary = re.split(r"\s+[-|–—:]\s+", cleaned, maxsplit=1)[0].strip()
+    return bool(_SIGN_IN_HEADING_RE.match(cleaned) or _SIGN_IN_HEADING_RE.match(primary))
+
+
 def detect_workday_blocker(
-    title: str, text: str, *, has_password_input: bool = False, has_sign_in_control: bool = False
+    title: str,
+    text: str,
+    *,
+    has_password_input: bool = False,
+    has_sign_in_control: bool = False,
+    has_application_controls: bool = False,
+    has_captcha_widget: bool = False,
+    heading: str = "",
+    has_sign_in_heading: bool = False,
 ) -> str | None:
     """Classify a blocking external ATS page before trying to fill it."""
     sample = f"{title}\n{text[:2500]}"
-    if _CAPTCHA_RE.search(sample):
+    if has_captcha_widget or _CAPTCHA_RE.search(_RECAPTCHA_NOTICE_RE.sub("", sample)):
         return "captcha"
     if _EMAIL_VERIFY_RE.search(sample):
         return "email_verification"
     if _SESSION_EXPIRED_RE.search(sample):
         return "session_expired"
-    if has_password_input or has_sign_in_control:
+    if (
+        has_password_input
+        or has_sign_in_control
+        or has_sign_in_heading
+        or _is_sign_in_heading(heading)
+        or _is_sign_in_heading(title)
+        or _STRONG_SIGN_IN_RE.search(sample)
+    ):
         return "sign_in"
-    if len(text.strip()) < 1200 and _SIGN_IN_RE.search(sample):
-        return "sign_in"
+    if len(text.strip()) < 1200:
+        check_text = _HARMLESS_FORM_AUTH_RE.sub("", sample) if has_application_controls else sample
+        if _SIGN_IN_RE.search(check_text):
+            return "sign_in"
     return None
 
 
@@ -177,21 +280,36 @@ def _cookie_matches_host(domain: str, host: str) -> bool:
     return clean_host == clean_domain or clean_host.endswith(f".{clean_domain}")
 
 
-def _match_choice(options: Sequence[tuple[str, str]], target: str) -> tuple[str, str] | None:
+def _match_choice(
+    options: Sequence[tuple[str, str]], target: str, *, require_nonempty_value: bool = False
+) -> tuple[str, str] | None:
     wanted = target.replace("\u2019", "'").strip().lower()
     if not wanted:
         return None
-    for value, text in options:
+    candidates = [
+        (value, text)
+        for value, text in options
+        if text.strip() and (not require_nonempty_value or value.strip())
+    ]
+    for value, text in candidates:
         norm_text = text.replace("\u2019", "'").strip().lower()
-        norm_val = value.replace("\u2019", "'").strip().lower()
-        if norm_text == wanted or (norm_val and norm_val == wanted):
+        if norm_text == wanted and not _PLACEHOLDER_OPTION_RE.match(norm_text):
             return value, text
+    if wanted in ("yes", "no"):
+        prefix = re.compile(rf"^{re.escape(wanted)}\s*[,:;\-\u2013\u2014(\[]", re.IGNORECASE)
+        matches = [
+            (value, text)
+            for value, text in candidates
+            if prefix.match(text.replace("\u2019", "'").strip())
+            and not _PLACEHOLDER_OPTION_RE.match(text.replace("\u2019", "'").strip())
+        ]
+        return matches[0] if len(matches) == 1 else None
     # "Male" must not match "Female", nor "No" match "I do not know": whole words, one candidate only.
     whole = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)", re.IGNORECASE)
     wanted_negative = bool(_NEGATION_RE.search(wanted))
     partial = [
         (value, text)
-        for value, text in options
+        for value, text in candidates
         if whole.search(text.replace("\u2019", "'"))
         and (wanted_negative or not _NEGATION_RE.search(text.replace("\u2019", "'")))
     ]
@@ -217,6 +335,11 @@ class WorkdayApplier:
         approver: Callable[["ApplicationResult"], "Approval"] | None = None,
         profiles_dir: Path | None = None,
         wd_selectors: WorkdaySelectors | None = None,
+        *,
+        probe_timeout_ms: int = 500,
+        nav_timeout_ms: int = 2000,
+        spa_settle_s: float = 3.0,
+        disabled_wait_s: float = 15.0,
     ) -> None:
         self.context = context
         self.settings = settings
@@ -232,6 +355,10 @@ class WorkdayApplier:
         self.approver = approver
         self.profiles_dir = profiles_dir or (settings.auth_path.parent / "browser_profiles")
         self.wd = wd_selectors or WorkdaySelectors()
+        self.probe_timeout_ms = probe_timeout_ms
+        self.nav_timeout_ms = nav_timeout_ms
+        self.spa_settle_s = spa_settle_s
+        self.disabled_wait_s = disabled_wait_s
 
     # ------------------------------------------------------------------ per-site profile
 
@@ -334,7 +461,7 @@ class WorkdayApplier:
             )
             return True
         if form_field.tag == "select":
-            match = _match_choice(form_field.options, explicit)
+            match = _match_choice(form_field.options, explicit, require_nonempty_value=True)
             if match is None:
                 result.manual.append(
                     ManualItem(name, f"no option matching profile value {explicit!r}", form_field.required)
@@ -434,7 +561,7 @@ class WorkdayApplier:
                     ManualItem(group.question, f"no option matching {explicit!r}", group.required)
                 )
                 return
-            chosen_idx = next(i for i, opt in enumerate(options) if opt[0] == match[0])
+            chosen_idx = next(i for i, opt in enumerate(options) if opt == match)
             page.locator(f'[data-coop-idx="{group.options[chosen_idx].idx}"]').check()
             result.answers[group.question] = match[1]
             result.entered_values[group.question] = match[1]
@@ -513,14 +640,15 @@ class WorkdayApplier:
         )
         return result
 
-    @staticmethod
-    def _visible(page: Page, selector: str, timeout_ms: int = 500) -> Locator | None:
-        return first_visible([page.locator(selector).filter(visible=True)], timeout_ms)
+    def _visible(self, page: Page, selector: str, timeout_ms: int = 500) -> Locator | None:
+        return first_visible(
+            [page.locator(selector).filter(visible=True)], min(timeout_ms, self.probe_timeout_ms)
+        )
 
-    def _click_and_settle(self, page: Page, button: Locator, timeout_ms: int = 2000) -> None:
+    def _click_and_settle(self, page: Page, button: Locator) -> None:
         clicked = False
         try:
-            with page.expect_navigation(wait_until="load", timeout=timeout_ms):
+            with page.expect_navigation(wait_until="load", timeout=self.nav_timeout_ms):
                 button.click()
                 clicked = True
         except PlaywrightError:
@@ -529,9 +657,9 @@ class WorkdayApplier:
         settle(page)
         self.throttle.pause()
 
-    def _wait_if_next_disabled(self, page: Page, timeout_s: float = 15.0) -> None:
+    def _wait_if_next_disabled(self, page: Page) -> None:
         """Wait while a Save & Continue / Next button is disabled during an in-flight SPA save."""
-        deadline = time.monotonic() + timeout_s
+        deadline = time.monotonic() + self.disabled_wait_s
         while time.monotonic() < deadline:
             if self._visible(page, self.wd.submit_button, 100) is not None:
                 return
@@ -546,14 +674,14 @@ class WorkdayApplier:
                 return
             page.wait_for_timeout(200)
 
-    def _click_next_atomically(self, page: Page, button: Locator, timeout_ms: int = 2000) -> bool:
+    def _click_next_atomically(self, page: Page, button: Locator) -> bool:
         """Atomically verify label + enabled state in JS and click Next so a relabel to Submit cannot race."""
         self._wait_if_next_disabled(page)
         before_url = page.url
         before_body = page.inner_text("body")[:2000]
         outcome = ""
         try:
-            with page.expect_navigation(wait_until="load", timeout=timeout_ms):
+            with page.expect_navigation(wait_until="load", timeout=self.nav_timeout_ms):
                 outcome = button.evaluate(_ATOMIC_CLICK_NEXT_JS, _NEXT_BUTTON_TEXT.pattern)
         except PlaywrightError:
             if not outcome:
@@ -563,7 +691,7 @@ class WorkdayApplier:
         settle(page)
         if page.url == before_url:
             self._wait_if_next_disabled(page)
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + self.spa_settle_s
             while time.monotonic() < deadline:
                 if (
                     page.url != before_url
@@ -574,6 +702,24 @@ class WorkdayApplier:
                 page.wait_for_timeout(150)
         self.throttle.pause()
         return True
+
+    def _visible_next(self, page: Page) -> Locator | None:
+        # Workday tenants often reuse pageFooterNextButton / bottom-navigation-next-button for Submit.
+        # Never treat a button as Next unless its visible label is on the explicit Next allowlist.
+        button = self._visible(page, self.wd.next_button)
+        return button if button is not None and _NEXT_BUTTON_TEXT.match(_button_text(button)) else None
+
+    def _page_controls(self, page: Page) -> tuple[bool, bool, list[str]]:
+        try:
+            raw = page.evaluate(_PAGE_CONTROLS_JS)
+        except PlaywrightError:
+            return False, False, []
+        headings = raw.get("headings") if isinstance(raw, dict) else []
+        return (
+            bool(raw.get("appField")),
+            bool(raw.get("signinButton")),
+            [str(h) for h in headings] if isinstance(headings, list) else [],
+        )
 
     # ------------------------------------------------------------------ main flow
 
@@ -598,14 +744,33 @@ class WorkdayApplier:
         for _ in range(MAX_WORKDAY_STEPS):
             title = page.title()
             body = page.inner_text("body")
+            # Read before the sign-in evidence, so a login form that renders late still stops the run.
+            has_app_field, has_signin_btn, headings = self._page_controls(page)
+            has_controls = (
+                has_app_field
+                or self._visible(page, self.wd.submit_button) is not None
+                or self._visible_next(page) is not None
+            )
+            signals = read_signin_signals(page)
             has_pw = page.locator('input[type="password"]').filter(visible=True).count() > 0
-            # An email-only first step must never be typed into: sign-in stays manual.
+            # On long job-description landing pages, ignore incidental nav/talent-community buttons.
+            signin_btn_active = has_signin_btn and (has_controls or len(body.strip()) < 1200)
+            # An email-only or sign-in/create-account step must never be typed into: sign-in stays manual.
             has_signin_control = (
-                read_signin_signals(page).has_email_only_prompt
+                signals.has_email_only_prompt
+                or signin_btn_active
                 or self._visible(page, self.wd.sign_in_button, 300) is not None
             )
+            has_signin_heading = any(_is_sign_in_heading(h) for h in headings)
             blocker = detect_workday_blocker(
-                title, body, has_password_input=has_pw, has_sign_in_control=has_signin_control
+                title,
+                body,
+                has_password_input=has_pw,
+                has_sign_in_control=has_signin_control,
+                has_application_controls=has_controls,
+                has_captcha_widget=page.locator(self.wd.captcha_widget).filter(visible=True).count() > 0,
+                heading=signals.heading,
+                has_sign_in_heading=has_signin_heading,
             )
             if blocker == "captcha":
                 return self._fail_with_alert(
@@ -692,11 +857,7 @@ class WorkdayApplier:
                 )
 
             submit = self._visible(page, self.wd.submit_button)
-            next_btn = self._visible(page, self.wd.next_button)
-            # Workday tenants often reuse pageFooterNextButton / bottom-navigation-next-button for Submit.
-            # Never treat a button as Next unless its visible label is on the explicit Next allowlist.
-            if next_btn is not None and not _NEXT_BUTTON_TEXT.match(_button_text(next_btn)):
-                next_btn = None
+            next_btn = self._visible_next(page)
 
             if submit is not None and next_btn is None:
                 # Stop before final Submit. Never click without explicit approval.
