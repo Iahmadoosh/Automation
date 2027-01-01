@@ -23,7 +23,7 @@ from pathlib import Path
 from playwright.sync_api import Browser, Page, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 
-from adapters.coop_approval import TelegramApprover, auto_approve
+from adapters.coop_approval import AUTO_SUBMIT_DISABLED, TelegramApprover
 from adapters.coop_selectors import load_selectors
 from adapters.cv_pdf import make_pdf_renderer
 from adapters.uottawa_coop import (
@@ -82,18 +82,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     run.add_argument(
         "--yes",
         action="store_true",
-        help="Live mode: skip the per-application prompt when no required field needs you",
+        help="Disabled: every application needs your explicit approval",
     )
     run.add_argument(
         "--unattended",
         action="store_true",
-        help="Headless and never prompts (needs --expand yes|no); submits only with --approve phone|auto",
+        help="Headless and never prompts (needs --expand yes|no); submits only with --approve phone",
     )
     run.add_argument(
         "--approve",
         choices=("terminal", "phone", "auto"),
-        help="Live mode: who approves each submit: terminal (default), phone (Telegram buttons; the "
-        "default with --unattended), or auto (only fully answered forms; the rest are skipped for review)",
+        help="Live mode: where you approve each submit: terminal (default) or phone (Telegram buttons; "
+        "the default with --unattended). auto is disabled",
     )
     run.add_argument(
         "--min-fit",
@@ -110,11 +110,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     sub.add_parser("notify-test", help="Send a test message to check the Telegram setup")
     args = parser.parse_args(argv)
     if args.command == "run":
+        if args.yes or args.approve == "auto":
+            parser.error(f"{'--yes' if args.yes else '--approve auto'}: {AUTO_SUBMIT_DISABLED}")
         args.approve = args.approve or ("phone" if args.unattended else "terminal")
         if args.unattended and args.expand == "ask":
             parser.error("--unattended needs --expand yes or --expand no (nobody is there to answer)")
         if args.unattended and args.approve == "terminal":
-            parser.error("--unattended can't use --approve terminal; use phone or auto")
+            parser.error("--unattended can't use --approve terminal; use phone")
         if args.min_fit is not None and not 0 <= args.min_fit <= 100:
             parser.error("--min-fit must be between 0 and 100")
     return args
@@ -242,7 +244,7 @@ def _make_approver(
     approve: str, notifier: TelegramNotifier | None, timeout_min: float | None = None
 ) -> Callable[[ApplicationResult], Approval] | None:
     if approve == "auto":
-        return auto_approve
+        raise ConfigError(AUTO_SUBMIT_DISABLED)
     if approve == "phone":
         if notifier is None:
             raise ConfigError("--approve phone needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.")
@@ -266,7 +268,6 @@ def _run(
             bot.run(
                 dry_run=label != "live",
                 max_applications=args.max or settings.max_applications,
-                auto_confirm=args.yes,
                 expand=args.expand,
                 preview=label == "preview",
             )

@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from core.config import DEFAULT_SKIP_KEYWORDS
+from core.config import DEFAULT_EDUCATION_LEVEL, DEFAULT_SKIP_KEYWORDS
 from engine.llm import LLMClient, extract_json
 
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9+#.-]*[a-z0-9+#]|[a-z]{2,}")
@@ -108,6 +108,17 @@ _KNOWN_TECH = frozenset(
         "solidworks",
     }
 )
+_CS_TITLE_PATTERN = re.compile(
+    r"\b(?:software|front[- ]?end|back[- ]?end|full[- ]?stack|web\s+dev(?:elop\w*)?"
+    r"|web\s+engineer|mobile\s+dev(?:elop\w*)?|developer|programmer|computer\s+science"
+    r"|cyber\s?security|devops|cloud\s+engineer|data\s+(?:engineer|scien\w*)"
+    r"|machine\s+learning|\bai\b|\bml\b|qa\s+engineer|test\s+automation)\b",
+    re.IGNORECASE,
+)
+
+# With these in the title, words like "AI" don't outweigh the model calling the job non-CS.
+_HARDWARE_TITLE_PATTERN = re.compile(r"\b(?:analog|circuits?|pcb|mechanical)\b", re.IGNORECASE)
+
 _HARD_BLOCKER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -147,22 +158,51 @@ _RED_FLAG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
+# Line-anchored and ending in ":" or end of line, so prose such as "Requirements gathering" is not a heading.
+_WS = r"[ \t\u00a0]"
+_QUALIFICATIONS_HEADING = re.compile(
+    r"^[ \t\u00a0#*•·–-]*"
+    rf"(?:(?:required|minimum|basic|preferred|desired|key|job|position|your|our|technical|additional"
+    rf"|essential|mandatory|education|role|candidate){_WS}+"
+    rf"|(?:required{_WS}+)?skills{_WS}*(?:&|and){_WS}*"
+    rf"|education{_WS}*(?:&|and){_WS}*)?"
+    rf"(?:qualifications|requirements|exigences"
+    rf"|what{_WS}+you(?:['’]ll|{_WS}+will)?{_WS}+(?:need|bring))"
+    rf"(?:{_WS}*[&/]{_WS}*(?:skills|qualifications|requirements|experience|education)"
+    rf"|{_WS}+(?:and|et){_WS}+(?:skills|qualifications|requirements|experience|education|compétences|exigences|expérience)"
+    rf"|{_WS}+to{_WS}+(?:succeed|the{_WS}+(?:team|table|role))|{_WS}+(?:requises|du{_WS}+poste))?"
+    rf"(?:{_WS}*\([^)\r\n]{{1,40}}\))?"
+    r"[ \t\u00a0*]*(?::|\r?$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_REQUIRED_HEADING = re.compile(
+    r"\b(?:minimum|required|basic|essential|mandatory)\b",
+    re.IGNORECASE,
+)
+_PREFERRED_HEADING = re.compile(
+    r"\b(?:preferred|desired|additional|bonus|nice[\s-]to[\s-]have)\b",
+    re.IGNORECASE,
+)
+
 FIT_SYSTEM_PROMPT = (
     "You evaluate how well a university co-op job posting fits a Computer Science student's resume and "
     "profile. The candidate is looking for any internship in computing.\n"
     'Reply with ONLY a JSON object: {"score": <int 0-100>, "cs_related": <bool>, '
     '"reasons": [<short strings>], "red_flags": [<short strings>]}.\n'
     "Role relevance rules:\n"
-    "- CS-related roles (software, web/mobile, AI/ML, data, cybersecurity, cloud, DevOps, "
-    "IT/systems administration, software QA/testing): set cs_related=true and score 0-100 on skill "
-    "and eligibility fit:\n"
+    "- CS-related roles ALWAYS include: software engineering/development, front-end, back-end, "
+    "full-stack, web development, mobile development, UI/web engineering, AI/ML, ML infrastructure, "
+    "data science/engineering/analytics, cybersecurity, cloud, DevOps/SRE, systems, distributed "
+    "systems, compilers, IT/systems administration, and software QA/testing. Never mark web, "
+    "front-end, back-end, or full-stack development as not CS-related. For CS-related roles, set "
+    "cs_related=true and score 0-100 on skill and eligibility fit:\n"
     "  * 80-100: strong alignment with the student's skills, program, and projects.\n"
     "  * 60-79: reasonable fit; most core skills match or are transferable.\n"
     "  * 40-59: weak fit; significant missing domain/stack or tangential discipline.\n"
     "  * 0-39: poor fit; hard disqualifier or major mismatch.\n"
     "- Not CS-related roles (sales, marketing, retail, business analysis without a software focus, "
-    "electrical/electronics/mechanical/aerospace engineering): set cs_related=false, score=0, and "
-    'include "not computer-science related" in red_flags.\n'
+    "electrical/electronics/mechanical/aerospace engineering, analog, circuit or PCB design): set "
+    'cs_related=false, score=0, and include "not computer-science related" in red_flags.\n'
     "- Hard blockers (security clearance, controlled goods, an explicit requirement for a degree the "
     "student doesn't have, or 5+ years of experience): set score=0 and name the blocker in red_flags.\n"
     "Keep reasons and red_flags concise (at most 4 items each). No markdown or commentary outside JSON."
@@ -223,13 +263,49 @@ def check_blocklist(
         match = block_keywords.search(blob)
         if match:
             return f"blocked keyword ({match.group(0)!r})"
-    if skip_keywords is not None and skip_keywords.search(posting.title or ""):
+    if (
+        skip_keywords is not None
+        and skip_keywords.search(posting.title or "")
+        and not _CS_TITLE_PATTERN.search(posting.title or "")
+    ):
         return "not computer-science related"
     text_for_blockers = "\n".join(filter(None, (posting.title, posting.description)))
     for pattern, label in _HARD_BLOCKER_PATTERNS:
         if pattern.search(text_for_blockers):
             return label
     return None
+
+
+def _heading_rank(match: re.Match[str], description: str) -> int:
+    """Lower rank is preferred: required heading > bare heading > inline heading > preferred."""
+    text = match.group()
+    if _PREFERRED_HEADING.search(text):
+        return 4
+    line_end = description.find("\n", match.end())
+    has_trailing = bool(description[match.end() : None if line_end == -1 else line_end].strip())
+    is_required = bool(_REQUIRED_HEADING.search(text))
+    if is_required and not has_trailing:
+        return 0
+    if not has_trailing:
+        return 1
+    return 2 if is_required else 3
+
+
+def _truncate_description(description: str, limit: int = 3500) -> str:
+    """Cut a long description to limit, keeping the overview and the qualifications section."""
+    if len(description) <= limit:
+        return description
+    matches = list(_QUALIFICATIONS_HEADING.finditer(description))
+    if not matches:
+        return description[:limit]
+    heading = min(matches, key=lambda m: (_heading_rank(m, description), m.start() <= limit // 3))
+    start = heading.start()
+    separator = "\n...\n"
+    # At least a third is reserved for the overview; a short section near the end leaves it more.
+    head_len = max(limit // 3, limit - len(separator) - (len(description) - start))
+    if start <= head_len:
+        return description[:limit]
+    return (description[:head_len] + separator + description[start:])[:limit]
 
 
 def _candidate_blob(resume_text: str, profile: Mapping) -> str:
@@ -323,7 +399,7 @@ def _keyword_fit(posting: PostingLike, resume_text: str, profile: Mapping) -> Fi
     )
 
 
-def _parse_llm_fit(raw: str) -> FitResult | None:
+def _parse_llm_fit(raw: str, posting_title: str = "") -> FitResult | None:
     data = extract_json(raw)
     if not data or "score" not in data:
         return None
@@ -333,6 +409,9 @@ def _parse_llm_fit(raw: str) -> FitResult | None:
     reasons = _clean_list(data.get("reasons"))
     red_flags = _clean_list(data.get("red_flags"))
     if data.get("cs_related") is False:
+        if _CS_TITLE_PATTERN.search(posting_title) and not _HARDWARE_TITLE_PATTERN.search(posting_title):
+            # Guard against small local models falsely marking web/front-end/full-stack as non-CS.
+            return None
         if not any("not computer-science related" in f.lower() for f in red_flags):
             red_flags = ("not computer-science related", *red_flags)
         return FitResult(
@@ -359,9 +438,14 @@ def score_fit(
 ) -> FitResult:
     """Score how well a posting fits the student. Falls back to keyword matching on LLM failure."""
     if llm is not None:
+        raw_level = profile.get("education_level")
+        education_level = (
+            raw_level.strip().lower() if isinstance(raw_level, str) and raw_level.strip() else ""
+        ) or DEFAULT_EDUCATION_LEVEL
         profile_lines = [
             f"Program: {profile.get('program', '')}",
             f"Year: {profile.get('year', '')}",
+            f"Education level: {education_level}",
             f"Skills: {', '.join(profile.get('skills', []))}" if profile.get("skills") else "",
         ]
         user_prompt = "\n".join(
@@ -377,11 +461,11 @@ def score_fit(
                 f"Company: {posting.company}",
                 f"Level: {getattr(posting, 'level', '')}",
                 f"Programs: {getattr(posting, 'programs', '')}",
-                f"Description:\n{(posting.description or '')[:3500]}",
+                f"Description:\n{_truncate_description(posting.description or '')}",
             ]
         )
         raw = llm.query(FIT_SYSTEM_PROMPT, user_prompt, timeout=timeout)
-        parsed = _parse_llm_fit(raw)
+        parsed = _parse_llm_fit(raw, posting.title)
         if parsed is not None:
             return parsed
     return _keyword_fit(posting, resume_text, profile)

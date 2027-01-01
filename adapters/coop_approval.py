@@ -1,4 +1,4 @@
-"""Submit approvals for unattended runs: a tap on your phone (Telegram buttons) or a strict auto policy.
+"""Submit approvals for unattended runs: a tap on your phone (Telegram buttons), or a policy that refuses.
 
 Both are UOttawaCoopApplier `approver` hooks: called with the filled-in ApplicationResult right
 before Submit, they return an Approval. Anything uncertain is refused, never guessed.
@@ -14,10 +14,14 @@ from core.errors import NotifyError
 from core.notify import TelegramNotifier
 
 POLL_S = 25  # long-poll length; Telegram allows up to 50
+AUTO_SUBMIT_DISABLED = (
+    "automatic submission is disabled: approve every application yourself, in the terminal (default) "
+    "or on Telegram (--approve phone)"
+)
 
 
 def review_reasons(result: ApplicationResult) -> list[str]:
-    """Why the auto policy refuses this application; empty means it may be submitted.
+    """What needs a human look in this application; empty never means it may be submitted unasked.
 
     An empty model answer is already a ManualItem ("model returned no answer"), and postings
     under COOP_MIN_FIT are skipped before the form, so a missing score means fit was never checked.
@@ -31,10 +35,9 @@ def review_reasons(result: ApplicationResult) -> list[str]:
 
 
 def auto_approve(result: ApplicationResult) -> Approval:
-    reasons = review_reasons(result)
-    if reasons:
-        return Approval(False, "auto", now_iso(), "; ".join(reasons), needs_review=True)
-    return Approval(True, "auto", now_iso())
+    """Never approves: every submit needs an explicit terminal or Telegram approval."""
+    reason = "; ".join([*review_reasons(result), AUTO_SUBMIT_DISABLED])
+    return Approval(False, "auto", now_iso(), reason, needs_review=True)
 
 
 def approval_text(result: ApplicationResult) -> str:
@@ -53,10 +56,16 @@ def approval_text(result: ApplicationResult) -> str:
         lines.append(f"Fit: {result.fit_score}/100 ({result.fit_source or 'unknown'}{minimum})")
         lines += [f"+ {reason[:200]}" for reason in result.fit_reasons]
         lines += [f"! {flag[:200]}" for flag in result.fit_red_flags]
+    if result.entered_values:
+        lines += ["", "Entered values:"]
+        lines += [f"- {name[:80]}: {val[:200]}" for name, val in result.entered_values.items()]
     for question, answer in result.answers.items():
+        if question in result.entered_values:
+            continue
         lines += ["", f"Q: {question[:120]}", f"A: {answer[:400]}{'...' if len(answer) > 400 else ''}"]
     if result.manual:
-        lines += ["", "Left empty (optional):", *(f"- {m.label[:80]} ({m.note})" for m in result.manual)]
+        header = "Needs you:" if any(m.required for m in result.manual) else "Left empty (optional):"
+        lines += ["", header, *(f"- {m.label[:80]} ({m.note})" for m in result.manual)]
     if result.dialogs:
         lines += ["", f"Portal dialog dismissed: {result.dialogs[0][:120]}"]
     return "\n".join(lines)
@@ -121,6 +130,43 @@ class TelegramApprover:
         reason = f"no answer on phone within {self.timeout_min:g} min"
         self._tidy(self.notifier.edit_message, message_id, f"SKIPPED: {reason}\n\n{text}")
         return Approval(False, "timeout", now_iso(), reason)
+
+    def wait_for_continue(self, message: str) -> bool:
+        """Send a one-button [Continue] prompt (e.g. after manual sign-in) and wait for the tap."""
+        nonce = secrets.token_hex(4)
+        try:
+            message_id = self.notifier.send_buttons(message, [("Continue", f"continue:{nonce}")])
+            deadline = self.clock() + self.timeout_min * 60
+            while (left := deadline - self.clock()) > 0:
+                for press in self.notifier.poll_callbacks(int(min(POLL_S, left))):
+                    action, _, tag = str(press.get("data", "")).partition(":")
+                    if tag != nonce or action != "continue":
+                        continue
+                    sender = press.get("from") or {}
+                    name = sender.get("username") or sender.get("first_name") or str(sender.get("id", "?"))
+                    at = now_iso()
+                    self._tidy(self.notifier.answer_callback, str(press.get("id", "")), "Continuing")
+                    self._tidy(
+                        self.notifier.edit_message,
+                        message_id,
+                        f"CONTINUED by {name} at {at}\n\n{message}",
+                    )
+                    return True
+            reason = f"no Continue tap within {self.timeout_min:g} min"
+            self._tidy(self.notifier.edit_message, message_id, f"TIMED OUT: {reason}\n\n{message}")
+            return False
+        except NotifyError as exc:
+            print(f"  Phone continue prompt failed ({exc}).")
+            return False
+
+    def alert(self, message: str, screenshot: str = "") -> None:
+        """Best-effort phone alert with optional screenshot attachment."""
+        try:
+            self.notifier.send([message])
+            if screenshot and Path(screenshot).is_file():
+                self.notifier.send_document(Path(screenshot), "Screenshot")
+        except NotifyError as exc:
+            print(f"  (Phone alert not sent: {exc})")
 
     @staticmethod
     def _tidy(call: Callable[..., None], *args: object) -> None:

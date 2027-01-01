@@ -36,13 +36,16 @@ def settle(page: Page, timeout_ms: int = 15000) -> None:
         pass
 
 
-def goto_with_backoff(page: Page, url: str) -> int | None:
+def goto_with_backoff(page: Page, url: str, *, referer: str | None = None) -> int | None:
     """Navigate, retrying timeouts and 5xx responses with exponential backoff + jitter."""
     status: int | None = None
 
     def navigate() -> None:
         nonlocal status
-        response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        kwargs: dict = {"wait_until": "domcontentloaded", "timeout": 30000}
+        if referer:
+            kwargs["referer"] = referer
+        response = page.goto(url, **kwargs)
         status = response.status if response is not None else None
         if status is not None and status >= 500:
             raise PlaywrightError(f"HTTP {status} from {url}")

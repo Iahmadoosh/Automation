@@ -69,7 +69,7 @@ SCRAPE_CARDS_JS = r"""
     const link = links.find(a => (a.innerText || '').trim()) || links[0];
     link.setAttribute('data-coop-card', String(i));
     return {idx: i, text: e.innerText, linkText: (link.innerText || '').trim(),
-            href: link.getAttribute('href') || ''};
+            href: link.getAttribute('href') || '', resolvedHref: link.href || ''};
   });
 }
 """

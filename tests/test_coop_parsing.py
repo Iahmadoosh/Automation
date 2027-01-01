@@ -4,20 +4,28 @@ from pathlib import Path
 import pytest
 
 from adapters.coop_parsing import (
+    DOCTORAL_ELIGIBILITY_REASON,
+    GRADUATE_ELIGIBILITY_REASON,
     DocumentPrefs,
     FieldAction,
     FormField,
     Posting,
     canonical_href,
+    closed_posting_reason,
+    eligibility_skip_reason,
     enforce_limits,
     group_by_location,
     group_radios,
+    is_job_board_root_redirect,
+    is_legal_or_eeo_question,
     is_winter_2027_title,
     map_posting,
     match_options,
     parse_card,
     parse_limits,
     plan_field,
+    profile_attestation_value,
+    requires_doctoral_enrolment,
     unreadable_posting_reason,
 )
 
@@ -302,3 +310,448 @@ def test_is_winter_2027_title():
     assert not is_winter_2027_title("Software Developer Intern (Winter 2028)")
     assert not is_winter_2027_title("Software Developer Intern (Summer 2027)")
     assert not is_winter_2027_title("Software Developer Intern (Fall 2027)")
+
+
+def test_requires_doctoral_enrolment():
+    excerpt = (
+        "Required Qualifications: Currently enrolled in a Doctorate Degree program "
+        "in Computer Science, Artificial Intelligence, Machine Learning, or a related STEM field."
+    )
+    assert requires_doctoral_enrolment(excerpt)
+    assert requires_doctoral_enrolment("Must be currently enrolled in a Ph.D. program in CS.")
+    assert requires_doctoral_enrolment("Pursuing a doctoral degree in Machine Learning.")
+    assert requires_doctoral_enrolment("Enrolment in a full-time PhD program is required.")
+    assert not requires_doctoral_enrolment(
+        "Currently enrolled in a Bachelor's, Master's, or PhD program in Computer Science."
+    )
+    assert not requires_doctoral_enrolment("Work alongside fellow doctoral candidates on research projects.")
+    assert not requires_doctoral_enrolment("PhD preferred; strong Python skills required.")
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Enrolled in a PhD, Master's, or Bachelor's program",
+        "Enrolled in a Bachelor's, Master's or PhD program",
+        "Currently pursuing a PhD, MSc, or BSc in Computer Science.",
+        "Currently pursuing a Ph.D., M.S., or B.S. in Computer Science.",
+        "Pursuing a PhD or B.Eng. degree",
+        "Pursuing a PhD/MA/BA degree",
+        "Enrolled in a PhD or undergraduate program",
+        "Enrolled in a PhD, Master\u2019s, or Bachelor\u2019s program",
+        "Enrolled in a PhD program. Undergraduate students may also apply.",
+        "Currently enrolled in a PhD program;\nor a Bachelor's program.",
+        "Pursuing a PhD is a plus",
+        "Pursuing a PhD is a strong plus.",
+        "Preferably pursuing a PhD.",
+        "Pursuing a Ph.D. is considered an asset.",
+        "Nice to have: enrolled in a PhD program",
+        "Currently pursuing a Bachelor's degree. Preferred: pursuing a PhD",
+        "Preferred Qualifications:\n- Strong communication skills\n- Currently pursuing a PhD in CS",
+        "Nice to have\nPublications\nEnrolled in a doctoral program",
+        "Preferred qualifications: Strong Python. Pursuing a PhD.",
+        "You do not need to be enrolled in a PhD program.",
+        "Great for students interested in pursuing a PhD.",
+        "Work with researchers pursuing PhD topics",
+        "Collaborate with students who are currently pursuing a PhD.",
+        "Our mentors are pursuing doctoral degrees.",
+        "You will be pursuing PhD-level research problems.",
+        "Our team was founded by two PhD graduates.",
+        "PhD in Computer Science or equivalent experience.",
+        "Bachelor's degree in progress. Also open to those pursuing a PhD.",
+        "",
+    ],
+)
+@pytest.mark.parametrize("education_level", ["undergraduate", "masters", "phd"])
+def test_eligibility_keeps_open_optional_and_ambiguous_postings(description: str, education_level: str):
+    assert eligibility_skip_reason("Research Intern", description, education_level) is None
+    assert not requires_doctoral_enrolment(description)
+
+
+@pytest.mark.parametrize(
+    "title,description,level",
+    [
+        ("Applied Scientist Intern, PhD (Summer 2027)", "", ""),
+        ("Research Intern - PhD", "", ""),
+        ("ML Intern (Ph.D.)", "", ""),
+        ("Doctoral Intern", "", ""),
+        ("Research Intern (PhD Candidate)", "", ""),
+        ("PhD Candidate Intern", "", ""),
+        ("Research Intern - PhD Students", "", ""),
+        ("Internship for PhD Students", "", ""),
+        ("PhD Researcher Intern", "", ""),
+        ("Research Intern, PhD - Boston, MA", "", ""),
+        ("Research Intern - PhD", "Mentor undergraduate students. Bachelor's degree in CS required.", ""),
+        ("Research Intern", "Must be currently enrolled in a Ph.D. program in CS.", ""),
+        ("Research Intern", "MUST BE ENROLLED IN A PHD PROGRAM.", ""),
+        ("Research Intern", "Currently enrolled in, or pursuing, a full time Ph. D. program.", ""),
+        ("Research Intern", "Must be a current PhD student.", ""),
+        ("Research Intern", "Must be a Ph.D. Candidate in Computer Science.", ""),
+        ("Research Intern", "Must be pursuing a Ph.D. Python is a plus.", ""),
+        ("Research Intern", "Experience working with Python, currently enrolled in a PhD program.", ""),
+        (
+            "Research Intern",
+            "Preferred Qualifications:\nPublications\nMinimum Qualifications:\nPursuing a PhD in CS",
+            "",
+        ),
+        ("Research Intern", "Build models.", "PhD"),
+        ("Research Intern", "Build models.", "Currently enrolled in a doctoral program"),
+    ],
+)
+def test_eligibility_doctoral_only(title: str, description: str, level: str):
+    for education_level in ("undergraduate", "masters"):
+        assert (
+            eligibility_skip_reason(title, description, education_level, level) == DOCTORAL_ELIGIBILITY_REASON
+        )
+    assert eligibility_skip_reason(title, description, "phd", level) is None
+
+
+@pytest.mark.parametrize(
+    "title,description,level",
+    [
+        ("Research Intern", "Enrolled in a PhD or Master's program", ""),
+        ("Research Intern", "Pursuing a Master's or PhD degree", ""),
+        ("Research Intern", "Pursuing an M.Sc. or Ph.D. in Computer Science.", ""),
+        ("Research Intern", "Currently pursuing a graduate degree (MS/PhD)", ""),
+        ("Research Intern", "Must be a Master's or PhD student.", ""),
+        ("Research Intern", "Enrolled in a PhD program. Master's students may also apply.", ""),
+        ("Applied Scientist Intern, MS/PhD", "", ""),
+        ("Research Intern (Master's/PhD)", "", ""),
+        ("Research Intern (M.S./Ph.D.)", "", ""),
+        ("Research Intern, Master/PhD", "", ""),
+        ("Research Intern (Master or PhD)", "", ""),
+        ("Intern (Master, PhD)", "", ""),
+        ("Grad/PhD Intern", "", ""),
+        ("Research Intern", "Currently enrolled in a Master or PhD program.", ""),
+        ("Research Intern", "Must be pursuing a PhD. Also open to those pursuing a Master's degree.", ""),
+        ("MS/PhD Students Research Intern", "", ""),
+        ("Research Intern - PhD", "Currently enrolled in a Master's or PhD program.", ""),
+        ("Research Intern", "Build models.", "Master's, PhD"),
+    ],
+)
+def test_eligibility_graduate_only(title: str, description: str, level: str):
+    assert (
+        eligibility_skip_reason(title, description, "undergraduate", level)
+        == GRADUATE_ELIGIBILITY_REASON
+        == "requires graduate enrolment"
+    )
+    assert eligibility_skip_reason(title, description, "masters", level) is None
+    assert eligibility_skip_reason(title, description, "phd", level) is None
+    assert not requires_doctoral_enrolment(description)
+
+
+@pytest.mark.parametrize(
+    "title,description,level",
+    [
+        ("ML Intern, BS/MS/PhD", "", ""),
+        ("ML Intern, B.S./M.S./Ph.D.", "", ""),
+        ("ML Intern (BSc/MSc/PhD)", "", ""),
+        ("ML Intern (Bachelor's/Master's/PhD)", "", ""),
+        ("ML Intern - Undergrad/MS/PhD", "", ""),
+        ("ML Intern (PhD preferred)", "", ""),
+        ("PhD Recruiting Intern", "", ""),
+        ("Assistant to PhD Researchers", "", ""),
+        ("Research Assistant (with PhD students)", "", ""),
+        ("PhD Student Support Services Intern", "", ""),
+        ("PhD Program Assistant", "", ""),
+        ("PhD Thesis Data Annotation Intern", "", ""),
+        ("Lab Assistant - Doctoral Research Project", "", ""),
+        ("Software Developer - PhD Lab", "", ""),
+        ("ML Intern, PhD", "Enrolled in a Bachelor's, Master's or PhD program.", ""),
+        ("ML Intern", "Enrolled in a PhD program.", "Undergraduate, Doctoral"),
+        ("ML Intern", "Build models.", "3rd year, 4th year, PhD"),
+    ],
+)
+def test_eligibility_keeps_mixed_titles_and_levels(title: str, description: str, level: str):
+    for education_level in ("undergraduate", "masters", "phd"):
+        assert eligibility_skip_reason(title, description, education_level, level) is None
+
+
+def test_eligibility_normalizes_education_level_case():
+    assert eligibility_skip_reason("Applied Scientist Intern, PhD", "", "PHD") is None
+    assert (
+        eligibility_skip_reason("Applied Scientist Intern, MS/PhD", "", "  Undergraduate ")
+        == GRADUATE_ELIGIBILITY_REASON
+    )
+
+
+@pytest.mark.parametrize(
+    "requested,final",
+    [
+        ("https://index.test/job/61", "https://acme.com/careers#job-123"),
+        ("https://index.test/job/61", "https://acme.com/careers#/job/123"),
+        ("https://index.test/job/61", "https://acme.com/jobs#posting-45"),
+        ("https://index.test/job/61", "https://acme.com/jobs#12345"),
+        ("https://index.test/job/61", "https://acme.com/jobs#jobId=12345"),
+        ("https://index.test/job/61", "https://acme.com/careers#/jobs/software-engineer-intern"),
+        ("https://index.test/job/61", "https://acme.com/careers#/job/all-source-analyst"),
+        ("https://index.test/job/61", "https://acme.com/careers#job/index-analyst"),
+        ("https://index.test/job/61", "https://acme.com/careers#job-home-care-aide"),
+        ("https://index.test/job/61", "https://acme.com/careers#/jobs/error-analysis-engineer"),
+        ("https://index.test/job/61", "https://careers.acme.com/#/job/123"),
+        ("http://acme.com/careers", "https://acme.com/careers"),
+        ("http://acme.com/careers?team=ml", "https://acme.com/careers?team=ml"),
+        ("https://acme.com/careers", "https://www.acme.com/careers"),
+        ("https://www.acme.com/jobs", "https://acme.com/jobs"),
+        ("http://acme.com/careers", "https://www.acme.com/careers/"),
+        ("http://careers.acme.com", "https://careers.acme.com/"),
+    ],
+)
+def test_job_fragments_and_scheme_or_www_redirects_are_not_closed(requested: str, final: str):
+    assert not is_job_board_root_redirect(requested, final)
+    assert closed_posting_reason(requested, final, "Build Python tools.") is None
+
+
+@pytest.mark.parametrize(
+    "requested,final",
+    [
+        ("https://acme.com/jobs/123", "https://acme.com/jobs#"),
+        ("https://acme.com/jobs/123", "https://acme.com/jobs#top"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#main"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#content"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#job-openings"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#career-opportunities"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#job-not-found"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#/jobs/all"),
+        ("https://acme.com/jobs/123", "https://acme.com/careers#/jobs"),
+        ("http://acme.com/jobs/123", "https://www.acme.com/jobs"),
+    ],
+)
+def test_board_root_redirect_with_generic_fragment_is_closed(requested: str, final: str):
+    assert closed_posting_reason(requested, final, "") == f"redirected to job board ({final})"
+
+
+def test_closed_posting_reason_and_board_root_redirect():
+    assert (
+        closed_posting_reason(
+            "https://index.test/job/60",
+            "https://index.test/job/60",
+            "Toast: This job is no longer available. Join the team.",
+        )
+        == "This job is no longer available"
+    )
+    assert is_job_board_root_redirect(
+        "https://app.careerpuck.com/job-board/lyft/job/12345",
+        "https://app.careerpuck.com/job-board/lyft",
+    )
+    assert is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://careers.acme.test/jobs",
+    )
+    assert is_job_board_root_redirect(
+        "https://boards.greenhouse.io/acme/jobs/12345",
+        "https://boards.greenhouse.io/acme",
+    )
+    assert not is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://index.test/job/61",
+    )
+    assert not is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://apply.careers.acme.test/careers?pid=200067926",
+    )
+    assert not is_job_board_root_redirect(
+        "https://index.test/job/61",
+        "https://careers.acme.test/jobs/200067926",
+    )
+    assert (
+        closed_posting_reason(
+            "https://index.test/job/61",
+            "https://careers.acme.test/jobs/200067926",
+            "Software Developer Intern. Build Python tools.",
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[company-site]/job/1",
+        "http://example.com:bad/job/1",
+        "http://example.com:99999/job/1",
+    ],
+)
+def test_malformed_urls_never_raise(url: str):
+    card = parse_card({"linkText": "Dev", "href": url, "text": "Dev\nOrganization: Ciena"})
+
+    assert canonical_href(url) == ""
+    assert card.key == card.legacy_key
+    for requested, final in ((url, "https://acme.com/careers"), ("https://acme.com/jobs/1", url), (url, url)):
+        assert not is_job_board_root_redirect(requested, final)
+        assert closed_posting_reason(requested, final, "Build Python tools.") is None
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "/job/search-engineer",
+        "/job/listing-analyst",
+        "/job/filter-developer",
+        "/job/filter-engineer",
+        "/job/results-scientist",
+        "/job/all-source-analyst",
+        "/job/search-results-engineer",
+        "/job/search_engineer",
+    ],
+)
+def test_job_slug_starting_with_a_board_word_is_not_closed(fragment: str):
+    final = f"https://acme.com/careers#{fragment}"
+
+    assert not is_job_board_root_redirect("https://acme.com/jobs/123", final)
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "job-search",
+        "job-list",
+        "job-listings",
+        "job-board",
+        "job-search-results",
+        "job-posting-list",
+        "/job/search?page=2",
+        "/job/search/",
+    ],
+)
+def test_board_word_fragment_is_still_closed(fragment: str):
+    final = f"https://acme.com/careers#{fragment}"
+
+    assert is_job_board_root_redirect("https://acme.com/jobs/123", final)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Avez-vous un handicap?",
+        "Avez-vous des handicaps?",
+        "Êtes-vous une personne handicapée?",
+        "Avez-vous des incapacités?",
+        "Êtes-vous citoyen canadien ou résident permanent?",
+        "Êtes-vous citoyenne canadienne?",
+        "Do you have legal status to work in Canada?",
+        "Do you have the legal status required to work in Canada?",
+        "Avez-vous le statut légal pour travailler au Canada?",
+        "Avez-vous le statut légal requis pour travailler au Canada?",
+        "Avez-vous une autorisation de travail au Canada?",
+        "Pouvez-vous légalement travailler au Canada?",
+        "What is your immigration status?",
+        "Do you identify as a woman?",
+        "Do you self-identify as a woman?",
+        "Are you a woman?",
+        "Êtes-vous une femme?",
+        "Do you identify as a non-binary person?",
+        "Vous identifiez-vous comme une femme?",
+        "Vous identifiez-vous en tant que femme?",
+        "Genre",
+        "Genre (facultatif)",
+        "Genre (Homme/Femme)",
+        "Quel est votre genre?",
+        "Identité de genre",
+        "Expression de genre",
+        "À quel genre vous identifiez-vous?",
+        "Pouvez-vous travailler légalement au Canada?",
+        "Do you identify as a cisgender woman?",
+        "Do you consider yourself a woman?",
+        "Vous identifiez-vous comme étant une femme?",
+        "Are you authorized to work full-time?",
+        "Are you authorized to work 40 hours per week in Canada?",
+        "Are you eligible to work 40 hours per week in Canada?",
+        "Are you authorized to work full-time for any employer in Canada?",
+        "Are you eligible to work part-time or full-time in Canada?",
+        "Are you eligible to work full-time in Ontario?",
+        "Are you authorized to work full-time in Toronto?",
+        "Appartenez-vous à une minorité visible?",
+        "Faites-vous partie des minorités visibles?",
+        "Êtes-vous autochtone?",
+        "Appartenez-vous aux peuples autochtones?",
+        "Quelles sont vos origines ethniques?",
+        "Êtes-vous un ancien combattant?",
+        "Faites-vous partie des anciens combattants?",
+        "Auto-identification volontaire",
+        "Are you able to work in the U.S.?",
+        "Are you eligible to work shifts in Canada?",
+    ],
+)
+def test_french_and_english_legal_and_eeo_questions_are_detected(question: str):
+    assert is_legal_or_eeo_question(question), question
+
+
+def test_identify_as_woman_and_legal_status_do_not_guess_from_profile():
+    profile = {
+        "work_authorized": True,
+        "eeo": {"gender": "Man", "self_identification": "Yes"},
+    }
+    for question in (
+        "Do you identify as a woman?",
+        "Do you self-identify as a woman?",
+        "Do you identify as a man?",
+        "Are you a woman?",
+        "Êtes-vous une femme?",
+        "Vous identifiez-vous comme une femme?",
+        "Do you have legal status to work in Canada?",
+        "What is your immigration status?",
+    ):
+        assert is_legal_or_eeo_question(question), question
+        assert profile_attestation_value(question, profile) is None, question
+    assert profile_attestation_value("Quel est votre genre?", profile) == "Man"
+    assert profile_attestation_value("Voluntary Self-Identification", profile) == "Yes"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Quel genre de projets vous intéresse?",
+        "Quel genre de poste recherchez-vous?",
+        "Quel est votre genre de projet idéal?",
+        "Quel est votre genre de musique préféré?",
+        "What genre of games do you like to build?",
+    ],
+)
+def test_french_genre_meaning_kind_is_not_gender(question: str):
+    assert not is_legal_or_eeo_question(question), question
+    assert profile_attestation_value(question, {"eeo": {"gender": "Man"}}) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Are you authorized to work full-time without sponsorship?",
+        "Are you authorized to work full-time without visa sponsorship?",
+        "Are you authorized to work full-time for any employer in Canada without sponsorship?",
+        "Are you authorized to work 40 hours per week in Canada without sponsorship?",
+        "Are you eligible to work full-time in Ontario without sponsorship?",
+        "Without sponsorship, are you eligible to work full-time?",
+        "Without visa sponsorship, are you eligible to work full-time?",
+        "Without requiring sponsorship, are you eligible to work 40 hours per week?",
+        "Without sponsorship, are you authorized to work overtime?",
+        "Are you a citizen, permanent resident or otherwise eligible to work full-time?",
+        "Are you able to work full-time without sponsorship?",
+    ],
+)
+def test_compound_schedule_and_sponsorship_questions_return_none(question: str):
+    profile = {
+        "work_authorized": True,
+        "requires_sponsorship": False,
+        "citizenship": "Canadian citizen",
+    }
+    assert is_legal_or_eeo_question(question), question
+    assert profile_attestation_value(question, profile) is None, question
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Are you eligible to work overtime?",
+        "Are you eligible to work weekends?",
+        "Are you eligible to work on weekends?",
+        "Are you eligible to work shifts?",
+        "Are you eligible to work night shifts?",
+        "Are you eligible to work rotating shifts?",
+        "Are you eligible to work full-time?",
+        "Are you eligible to work 40 hours per week?",
+        "Are you authorized to work overtime?",
+    ],
+)
+def test_schedule_eligibility_is_not_legal_work_authorization(question: str):
+    assert not is_legal_or_eeo_question(question), question

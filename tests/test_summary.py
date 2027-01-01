@@ -104,3 +104,21 @@ def test_messages_include_counts_and_one_message_per_draft(tmp_path):
 def test_empty_day(tmp_path):
     messages = format_messages(build_summary(tmp_path / "coop", tmp_path / "outreach", DAY))
     assert messages == ["Job hunt summary - Tue Nov 24\n\nNothing ran today."]
+
+
+def test_new_statuses_appear_in_summary_and_needs_you(tmp_path):
+    coop = tmp_path / "coop"
+    write(
+        coop / "run-dry-20261124-090000.json",
+        [
+            entry("PhD Role", "skipped_eligibility", reason="requires doctoral enrolment"),
+            entry("Gone Role", "posting_closed", reason="This job is no longer available"),
+            entry("Auth Role", "needs_you", reason="sign-in required after clicking Apply"),
+        ],
+    )
+    summary = build_summary(coop, tmp_path / "outreach", DAY)
+    assert summary.needs_you == ["Auth Role @ Acme: sign-in required after clicking Apply"]
+    text = format_messages(summary)[0]
+    assert "Skipped, ineligible: 1" in text
+    assert "Posting closed: 1" in text
+    assert "Needs your action: 1" in text

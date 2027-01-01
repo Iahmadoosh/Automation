@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Ordered most-specific first: the first alias contained in a label wins.
 _FIELD_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -84,13 +84,478 @@ _UNAVAILABLE_EXPLICIT = re.compile(
     re.IGNORECASE,
 )
 _UNAVAILABLE_SHORT = re.compile(r"\bnot available\b", re.IGNORECASE)
+_CLOSED_POSTING_TEXT = re.compile(
+    r"\b(?:this\s+(?:job|posting|position|role|listing)\s+is\s+no\s+longer\s+available"
+    r"|(?:job|posting|position|role)\s+(?:is\s+)?no\s+longer\s+available)\b",
+    re.IGNORECASE,
+)
+_JOB_ID_QUERY_KEYS = frozenset(
+    {
+        "id",
+        "job",
+        "jobid",
+        "job_id",
+        "posting",
+        "postingid",
+        "posting_id",
+        "pid",
+        "gh_jid",
+        "reqid",
+        "req",
+        "jid",
+    }
+)
+_BOARD_ROOT_SEGMENTS = frozenset(
+    {
+        "jobs",
+        "job-board",
+        "jobboard",
+        "careers",
+        "career",
+        "openings",
+        "positions",
+        "opportunities",
+        "search",
+        "search-results",
+        "open-roles",
+        "open-positions",
+        "vacancies",
+    }
+)
+_BOARD_PARENT_SEGMENTS = frozenset({"job-board", "jobboard", "boards"})
+_CAREER_HOST_PREFIXES = ("careers.", "jobs.", "boards.", "apply.")
 _WINTER_2027_TITLE = re.compile(r"\bwinter\s+2027\b", re.IGNORECASE)
 WINTER_2027_REASON = "Winter 2027 posting: outside the Summer 2027, Fall 2027 and Winter 2028 terms"
+# A fragment made only of these ("job-search", "job-search-results") names the board; a longer slug
+# that merely starts with one ("job/search-engineer") names a job.
+_BOARD_WORD = r"(?:list|board|search|opening|posting|result|alert|categor|filter|section|opportunit)[^\W_]*"
+# Fragments that name one posting ("job-123", "/job/123", "12345"), unlike "top" or "job-openings".
+_JOB_FRAGMENT = re.compile(
+    r"^[!/]*\d+$"
+    r"|(?:^|[!/?&_-])(?:job|posting|position|role|opening|career|vacancy|req(?:uisition)?|(?:gh_)?jid)s?"
+    r"(?:[-_]?id)?(?:\d|[-_/=:]+"
+    rf"(?!(?:{_BOARD_WORD}(?:[-_]{_BOARD_WORD})*"
+    r"|not[-_]?found|all|home|index|overview|error)(?![\w-]))\w)",
+    re.IGNORECASE,
+)
+# Degree abbreviations stay case-sensitive: "ms", "ma" and "be" are also ordinary words.
+_DOCTORAL = r"\b(?i:ph\s?ds?|doctorates?|doctoral)\b(?![\s-]+(?i:level|topics?)\b)"
+_MASTERS = (
+    r"\b(?:(?i:master(?:'?s\b'?|(?=\s*(?:[/&]|\b(?:degree|program|student)\b"
+    r"|(?:,|\bor\b|\band\b)\s*(?:ph\s?ds?|doctorates?|doctoral)\b)))"
+    r"|(?<=/)master\b|(?:or|and)\s+master\b"
+    r"|masc|msc|meng|mcs"
+    r"|grad(?:uate)?(?=\s*(?:[/,&]|or\b|and\b))|or\s+grad(?:uate)?)\b"
+    r"|MS\b(?!\s+(?:Office|Excel|SQL)\b)|(?<!, )MA\b)"
+)
+_UNDERGRADUATE = (
+    r"\b(?:(?i:bachelor(?:'?s)?|under-?\s?grad(?:uate)?s?|basc|bsc|beng|btech|bcs|bmath)|BSE?|BA|BE(?=/))\b"
+)
+_ANY_DEGREE = rf"(?:{_DOCTORAL}|{_MASTERS}|{_UNDERGRADUATE})"
+_DEGREE_LEVELS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("phd", re.compile(_DOCTORAL)),
+    ("masters", re.compile(_MASTERS)),
+    ("undergraduate", re.compile(_UNDERGRADUATE)),
+)
+_STUDENTS = (
+    rf"(?:[\s.,/&']{{1,4}}(?:{_ANY_DEGREE}|(?i:or|and|degree)\b)){{0,6}}[.']?\s+(?i:students?|candidates?)\b"
+)
+_DEGREE_ENROLMENT = re.compile(
+    r"\b(?i:enrol{1,2}(?:ed|ment)|pursuing|studying|working\s+towards?)[\s,]+"
+    r"(?:(?i:in|for|an?|the|your|either|one|of|or|full[\s-]?time|accredited|graduate|advanced|degree|program)\b"
+    rf"[\s(:,-]*){{0,8}}{_ANY_DEGREE}"
+    rf"|\b(?i:must\s+be\s+(?:an?\s+)?(?:current(?:ly)?\s+)?(?:an?\s+)?){_ANY_DEGREE}{_STUDENTS}"
+)
+# Wording that opens a posting to a level below a doctorate without an enrolment verb.
+_LOWER_DEGREE_INVITE = re.compile(
+    rf"(?:{_MASTERS}|{_UNDERGRADUATE}){_STUDENTS}"
+    r"|\b(?i:undergrad(?:uate)?s)\b"
+    rf"|\b(?i:or\s+(?:an?\s+)?){_UNDERGRADUATE}"
+)
+_LEVEL_FILLER = re.compile(r"\b(?:students?|candidates?|only|level|degree|program|studies|or|and)\b", re.I)
+_OPTIONAL_WORDING = re.compile(
+    r"\b(?:prefer(?:red|ably|ence)?|assets?|plus|bonus|nice[\s-]to[\s-]haves?|optional(?:ly)?"
+    r"|advantage(?:ous)?|desir(?:able|ed)|ideally|beneficial|helpful|welcomed?|encouraged"
+    r"|not\s+(?:\w+\s+)?(?:required|necessary|needed|mandatory))\b",
+    re.IGNORECASE,
+)
+_ALSO_OPEN = re.compile(r"\balso\s+open\s+to\b", re.IGNORECASE)
+_SECTION_HEADING = re.compile(
+    r"^\W*(?:"
+    r"(?:[\w'&/()-]+\s+){0,5}(?:qualifications?|requirements?|criteria|education|eligibility"
+    r"|responsibilities|duties)\s*(?::|\W*$)"
+    r"|(?:preferred|desired|desirable|optional|bonus|assets?|nice[\s-]to[\s-]haves?|required|minimum"
+    r"|must[\s-]haves?)(?:\s+[\w'&/-]+){0,3}\s*(?::|\W*$)"
+    r"|[^:]{1,60}:\W*$)",
+    re.IGNORECASE,
+)
+_COLLEAGUES = (
+    r"(?:researchers|scientists|engineers|colleagues|mentors|teammates|team\s+members|peers"
+    r"|professors|faculty|staff|co-?workers)"
+)
+_WHO_ARE = r"(?:\s+(?:who|that|are|currently|actively|also)){0,4}\s*$"
+# Text right before an enrolment phrase showing it is not a requirement on the candidate.
+_NOT_CANDIDATE_PREFIX = re.compile(
+    rf"\b{_COLLEAGUES}{_WHO_ARE}"
+    r"|\b(?:(?:work\w*|collaborat\w+|partner\w*|interact\w*|engag\w+|learn\w*)\s+(?:\w+\s+){0,2}"
+    r"(?:with|alongside|from)|alongside|mentor(?:s|ing)?|supervis\w+|support(?:s|ing)?|assist(?:s|ing)?"
+    r"|help(?:s|ing)?|teach\w*|tutor\w*|includ\w+|compris\w+|consist\w*)\b"
+    rf"(?:[^.;\n]{{0,120}}\b(?:students|candidates|interns|people|team|group|those|{_COLLEAGUES}){_WHO_ARE}"
+    r"|(?:\s+\w+)?\s*$)"
+    r"|\b(?:not|no|never|without|if|whether|unless|cannot)\b|n't\b"
+    r"|\b(?:interest\w*\s+in|consider(?:ing)?|plan\w*\s+(?:on|to)|before|after|prepar\w+\s+(?:for|to))\s*$",
+    re.IGNORECASE,
+)
+_TITLE_ABOUT_DEGREE = re.compile(
+    r"\b(?:recruit\w*|admissions?|coordinator|administrat\w+|outreach)\b"
+    r"|\b(?:to|with|alongside|supporting|assisting)\s+(?:(?:the|our|a|an)\s+)?(?:ph\s?ds?|doctorates?|doctoral)\b"
+    r"|\b(?:ph\s?ds?|doctorates?|doctoral)\s+(?:student\s+(?:support|services|affairs|office|advisor|assistant)"
+    r"|program\b|thesis|theses|dissertation|lab(?:oratory)?|research\s+project|project\b"
+    r"|support|services|office|department|group|team|faculty)\b",
+    re.IGNORECASE,
+)
+_DOTTED_DEGREE = re.compile(r"\b(ph|b|m)\.\s?(?=(?:ds?|sc?|a|eng|a\.?sc)\b)", re.IGNORECASE)
+_CLAUSE_BREAK = re.compile(
+    r"\n+|;\s*|[!?]\s+|\.\s+(?!(?i:students?|candidates?|degree|program)\b)(?=[\W\d]*[A-Z])"
+)
+DOCTORAL_ELIGIBILITY_REASON = "requires doctoral enrolment"
+GRADUATE_ELIGIBILITY_REASON = "requires graduate enrolment"
 
 
 def is_winter_2027_title(title: str) -> bool:
     """True when a posting title (or English half of a bilingual title) targets Winter 2027."""
     return bool(_WINTER_2027_TITLE.search(title or ""))
+
+
+def _normalize_degrees(text: str) -> str:
+    return _DOTTED_DEGREE.sub(r"\1", (text or "").replace("\u2019", "'"))
+
+
+def _degree_levels(text: str) -> set[str]:
+    return {level for level, pattern in _DEGREE_LEVELS if pattern.search(text)}
+
+
+def _enrolment_levels(text: str) -> set[str]:
+    """Education levels a posting's text accepts; optional, negated and colleague mentions are ignored."""
+    levels: set[str] = set()
+    optional_section = False
+    for clause in _CLAUSE_BREAK.split(_normalize_degrees(text)):
+        heading = _SECTION_HEADING.match(clause)
+        if heading:
+            optional_section = bool(_OPTIONAL_WORDING.search(heading.group()))
+        for match in _LOWER_DEGREE_INVITE.finditer(clause):
+            if not _NOT_CANDIDATE_PREFIX.search(clause[: match.start()]):
+                levels |= _degree_levels(match.group()) - {"phd"}
+        if any(
+            not _NOT_CANDIDATE_PREFIX.search(clause[: match.start()])
+            for match in _DEGREE_ENROLMENT.finditer(clause)
+        ):
+            found = _degree_levels(clause)
+            optional = optional_section or _OPTIONAL_WORDING.search(clause)
+            if optional:
+                levels |= found & {"undergraduate"}
+            elif _ALSO_OPEN.search(clause):
+                levels |= found - {"phd"}
+            else:
+                levels |= found
+    return levels
+
+
+def _title_levels(title: str) -> set[str]:
+    title = _normalize_degrees(title)
+    levels = _degree_levels(title)
+    if _OPTIONAL_WORDING.search(title) or _TITLE_ABOUT_DEGREE.search(title):
+        levels.discard("phd")
+    return levels
+
+
+def _level_field_levels(level: str) -> set[str]:
+    """Levels named by the posting's level field; a PhD counts only when nothing but degrees is listed."""
+    level = _normalize_degrees(level)
+    levels = _degree_levels(level)
+    if re.search(r"\w", _LEVEL_FILLER.sub("", re.sub(_ANY_DEGREE, "", level))):
+        levels.discard("phd")
+    return levels
+
+
+def requires_doctoral_enrolment(text: str) -> bool:
+    """True when posting text requires current enrolment in a doctorate or PhD program."""
+    return _enrolment_levels(text) == {"phd"}
+
+
+def eligibility_skip_reason(
+    title: str, description: str, education_level: str, level: str = ""
+) -> str | None:
+    """Reason a student at education_level cannot apply; None when eligible or the wording is ambiguous."""
+    normalized_level = (education_level or "").strip().lower()
+    if normalized_level == "phd":
+        return None
+    accepted = (
+        _title_levels(title)
+        | _level_field_levels(level)
+        | _enrolment_levels(f"{level or ''}\n{description or ''}")
+    )
+    if "phd" not in accepted or "undergraduate" in accepted:
+        return None
+    if "masters" not in accepted:
+        return DOCTORAL_ELIGIBILITY_REASON
+    return GRADUATE_ELIGIBILITY_REASON if normalized_level == "undergraduate" else None
+
+
+def _normalize_host(netloc: str) -> str:
+    host = netloc.split("@")[-1].split(":")[0].lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def split_url(url: str) -> SplitResult | None:
+    """urlsplit that returns None for a malformed host or port instead of raising."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # urlsplit accepts a bad port; only reading it raises
+    except ValueError:
+        return None
+    return parts
+
+
+def _page_identity(url: str) -> tuple[str, str, str]:
+    """Host, path and query of a URL, ignoring scheme, "www." and fragment."""
+    parts = urlsplit(canonical_href(url))
+    return _normalize_host(parts.netloc), parts.path or "/", parts.query
+
+
+def is_job_board_root_redirect(requested_url: str, final_url: str) -> bool:
+    """True when opening a posting URL redirected to a company's job-board root."""
+    if not requested_url or not final_url:
+        return False
+    req = split_url(requested_url)
+    fin = split_url(final_url)
+    if req is None or fin is None or _page_identity(requested_url) == _page_identity(final_url):
+        return False
+    if fin.scheme.lower() not in ("http", "https"):
+        return False
+    fin_query_keys = {k.lower() for k, _ in parse_qsl(fin.query, keep_blank_values=True)}
+    if fin_query_keys & _JOB_ID_QUERY_KEYS or _JOB_FRAGMENT.search(fin.fragment):
+        return False
+
+    fin_segments = [seg.lower() for seg in fin.path.split("/") if seg]
+    req_segments = [seg.lower() for seg in req.path.split("/") if seg]
+    same_host = _normalize_host(req.netloc) == _normalize_host(fin.netloc)
+
+    if not fin_segments:
+        fin_host = fin.netloc.split(":")[0].lower()
+        return (same_host and bool(req_segments)) or fin_host.startswith(_CAREER_HOST_PREFIXES)
+
+    last = fin_segments[-1]
+    if last in _BOARD_ROOT_SEGMENTS:
+        return True
+    if (
+        len(fin_segments) >= 2
+        and fin_segments[-2] in _BOARD_PARENT_SEGMENTS
+        and not any(ch.isdigit() for ch in last)
+    ):
+        return True
+    return (
+        same_host
+        and len(fin_segments) == 1
+        and len(fin_segments) < len(req_segments)
+        and req_segments[:1] == fin_segments
+        and not any(ch.isdigit() for ch in last)
+    )
+
+
+def closed_posting_reason(requested_url: str, final_url: str, body_text: str) -> str | None:
+    """Short reason when an opened posting is closed or redirected to the job board; else None."""
+    if _CLOSED_POSTING_TEXT.search(body_text or ""):
+        return "This job is no longer available"
+    if is_job_board_root_redirect(requested_url, final_url):
+        return f"redirected to job board ({final_url})"
+    return None
+
+
+_WORK_AUTH_COUNTRY = (
+    r"(?:canada|united\s+states|u\.s\.a?\.?|usa|us|united\s+kingdom|u\.k\.?|uk"
+    r"|european\s+union|eu|ireland|australia|germany|france|mexico|india|china|japan)"
+)
+_SCHEDULE_AFTER_WORK = (
+    r"(?:(?:on\s+)?(?:overtime|weekends?|shifts?|evenings?|nights?|holidays?)"
+    r"|(?:night|evening|weekend|rotating)\s+shifts?|full[- ]?time|part[- ]?time|\d+\s+hours?)"
+)
+_AUTH_SCHEDULE_AFTER_WORK = (
+    r"(?:(?:on\s+)?(?:overtime|weekends?|shifts?|evenings?|nights?|holidays?)"
+    r"|(?:night|evening|weekend|rotating)\s+shifts?)"
+)
+_SCHEDULE_ONLY_QUESTION = re.compile(
+    rf"\s*are\s+you\s+(?:authori[sz]ed\s+to\s+work\s+{_AUTH_SCHEDULE_AFTER_WORK}"
+    rf"|eligible\s+to\s+work\s+{_SCHEDULE_AFTER_WORK}(?:\s+per\s+week)?)\s*[?.:*]*\s*",
+    re.IGNORECASE,
+)
+_WITHOUT_RE = re.compile(r"\b(?:without|sans)\b", re.IGNORECASE)
+_LEGAL_EEO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:work\s+permit|study\s+permit|permis\s+de\s+travail"
+            r"|permis\s+d['\u2019][ée]tudes|(?:visa|immigration)\s+status"
+            r"|statut\s+d['\u2019]immigration)\b",
+            re.IGNORECASE,
+        ),
+        "work_permit_status",
+    ),
+    (
+        re.compile(
+            r"\b(?:legally\s+(?:authori[sz]\w*|eligib\w*|entitled|permitted|allowed|able)\s+to\s+work"
+            r"|can\s+you\s+legally\s+work|authori[sz]\w*\s+to\s+work|eligib\w*\s+to\s+work"
+            rf"|(?:entitled|permitted|allowed|able)\s+to\s+"
+            rf"(?:legally\s+)?work(?:\s+{_SCHEDULE_AFTER_WORK})?\s+in\s+(?:the\s+)?{_WORK_AUTH_COUNTRY}"
+            r"|(?:legal\s+)?right\s+to\s+work|legal\s+status(?:\s+required)?\s+to\s+work"
+            r"|(?:work|employment)\s+authori[sz]\w*|autorisation\s+de\s+travail"
+            r"|pouvez-vous\s+(?:l[ée]galement\s+travailler|travailler\s+l[ée]galement)"
+            r"|autoris[ée](?:\(e\)|e)?s?\s+[àa]\s+travailler|droit\s+(?:l[ée]gal\s+)?de\s+travailler"
+            r"|statut\s+l[ée]gal(?:\s+requis)?\s+pour\s+travailler|admissible\s+[àa]\s+travailler)(?!\w)",
+            re.IGNORECASE,
+        ),
+        "work_authorized",
+    ),
+    (
+        re.compile(
+            r"\b(?:sponsorship|parrainage|visa\s+sponsor\w*|immigration\s+sponsor\w*|require\s+(?:a\s+)?visa)\b",
+            re.IGNORECASE,
+        ),
+        "requires_sponsorship",
+    ),
+    (
+        re.compile(
+            r"\b(?:citizenship|citizen|permanent\s+resident"
+            r"|citoyen(?:ne|net[ée])?s?|r[ée]sident(?:e|\(e\))?s?\s+permanent(?:e|\(e\))?s?)\b",
+            re.IGNORECASE,
+        ),
+        "citizenship",
+    ),
+    (
+        re.compile(
+            r"(?:^\s*genre(?:\s*\([^)]*\))?\s*[:*?]*\s*$"
+            r"|\b(?:gender|(?:identit[ée]|expression)\s+de\s+genre"
+            r"|votre\s+genre(?!\s+d(?:e\b|['\u2019]))"
+            r"|quel\s+genre\s+vous\s+identifi\w*"
+            r"|pronouns?|sex|sexe|transgender|transgenre|non[- ]?binaire)\b)",
+            re.IGNORECASE,
+        ),
+        "gender",
+    ),
+    (
+        re.compile(
+            r"\b(?:race|racializ\w*|personne\s+racis[ée]e|ethnic(?:ity|\s+origin)|origines?\s+[ée]thniques?"
+            r"|hispanic|latino|latina|latinx|visible\s+minorit(?:y|ies)|minorit[ée]s?\s+visibles?"
+            r"|indigenous|aboriginal|autochtones?|first\s+nations|premi[èe]res\s+nations|m[ée]tis|inuit)\b",
+            re.IGNORECASE,
+        ),
+        "ethnicity",
+    ),
+    (
+        re.compile(
+            r"\b(?:veteran|v[ée]t[ée]rans?|anciens?\s+combattants?"
+            r"|anciennes?\s+combattantes?|military\s+status)\b",
+            re.IGNORECASE,
+        ),
+        "veteran_status",
+    ),
+    (
+        re.compile(r"\b(?:disabilit(?:y|ies)|handicaps?|handicap[ée]e?s?|incapacit[ée]s?)\b", re.IGNORECASE),
+        "disability_status",
+    ),
+    (
+        re.compile(
+            r"\b(?:(?:(?:self[- ]?)?identify\s+as|consider\s+yourself|are\s+you)\s+(?:a\s+)?"
+            r"(?:cisgender\s+)?(?:woman|man|non[- ]?binary|female|male|two[- ]?spirit)"
+            r"|[êe]tes-vous\s+une?\s+(?:femme|homme)"
+            r"|(?:identifi\w*(?:-vous)?\s+comme(?:\s+[ée]tant)?|en\s+tant\s+que)\s+(?:une?\s+)?(?:femme|homme))\b",
+            re.IGNORECASE,
+        ),
+        "specific_identity",
+    ),
+    (
+        re.compile(
+            r"\b(?:sexual\s+orientation|orientation\s+sexuelle|lgbtq\w*"
+            r"|self[- ]?identif\w*|auto[- ]?identif\w*"
+            r"|eeo|equal\s+employment|[ée]quit[ée]\s+en\s+mati[èe]re\s+d['\u2019]emploi)\b",
+            re.IGNORECASE,
+        ),
+        "self_identification",
+    ),
+)
+_WORK_AUTH_POSITIVE = re.compile(
+    r"^\s*(?:are\s+you\b|do\s+you\s+have\b|can\s+you\b|i\s+(?:am|confirm)\b"
+    r"|(?:work|employment)\s+authori[sz]ation\s*[:?]?\s*$"
+    r"|[êe]tes-vous\b|avez-vous\s+le\s+droit\b)",
+    re.IGNORECASE,
+)
+_WORK_AUTH_DISQUALIFIER = re.compile(
+    r"(?:\b(?:need|needs|needing|require|requires|requiring|temporary|temporaire|expir\w*"
+    r"|pending|revok\w*|lack\w*|restrict\w*|limit\w*|condition\w*|not|permit|permis"
+    r"|visa|status|statut|type)\b|n't\b)",
+    re.IGNORECASE,
+)
+_OTHER_COUNTRY_RE = re.compile(
+    r"(?<!\w)(?:u\.s\.a?\.?|u\.k\.?)(?!\w)"
+    r"|\b(?:united\s+states|[ée]tats-unis|usa|america|united\s+kingdom|royaume-uni"
+    r"|european\s+union|europe|ireland|irlande|england|scotland|wales|australia|australie"
+    r"|germany|allemagne|france|india|inde|china|chine|japan|japon|mexico|mexique"
+    r"|singapore|netherlands|switzerland|brazil|spain|italy|poland|sweden|israel|korea)\b",
+    re.IGNORECASE,
+)
+_OTHER_COUNTRY_CODE_RE = re.compile(r"\b(?:US|UK|EU)\b")
+_NAMED_NON_CANADA_PLACE_RE = re.compile(
+    r"\b(?:in|for|within|aux?|en)\s+(?:the\s+)?"
+    r"(?!(?:Canada|Canadian|Canadien\w*|Ontario|Quebec|Qu[ée]bec|Ottawa|Toronto|Montreal|Montr[ée]al"
+    r"|Vancouver|Alberta|British\s+Columbia|Colombie-Britannique|Manitoba|Saskatchewan|Nova\s+Scotia"
+    r"|New\s+Brunswick|Newfoundland|Prince\s+Edward\s+Island)\b)"
+    r"[A-ZÉÈÊ][A-Za-zÀ-ÿ.-]{1,}"
+)
+
+
+def is_legal_or_eeo_question(question: str) -> bool:
+    """True for legal attestations (work auth, sponsorship, citizenship) or EEO/demographic questions."""
+    if _SCHEDULE_ONLY_QUESTION.fullmatch(question):
+        return False
+    return any(pattern.search(question) for pattern, _ in _LEGAL_EEO_PATTERNS)
+
+
+def _mentions_non_canada_country(question: str) -> bool:
+    return bool(
+        _OTHER_COUNTRY_RE.search(question)
+        or _OTHER_COUNTRY_CODE_RE.search(question)
+        or _NAMED_NON_CANADA_PLACE_RE.search(question)
+    )
+
+
+def profile_attestation_value(question: str, profile: Mapping) -> str | None:
+    """Explicit value from profile.json for a legal/EEO question, or None (never guessed)."""
+    if _SCHEDULE_ONLY_QUESTION.fullmatch(question):
+        return None
+    matched_keys = [key for pattern, key in _LEGAL_EEO_PATTERNS if pattern.search(question)]
+    if len(matched_keys) > 1 and "self_identification" in matched_keys:
+        matched_keys = [key for key in matched_keys if key != "self_identification"]
+    if len(matched_keys) != 1:
+        return None
+    key = matched_keys[0]
+    if key in ("work_permit_status", "specific_identity"):
+        return None
+    if key == "requires_sponsorship" and _WITHOUT_RE.search(question):
+        return None
+    if key == "work_authorized":
+        norm_q = question.replace("\u2019", "'")
+        if _WORK_AUTH_DISQUALIFIER.search(norm_q) or not _WORK_AUTH_POSITIVE.search(norm_q):
+            return None
+    if key in ("work_authorized", "requires_sponsorship") and _mentions_non_canada_country(question):
+        return None
+    eeo = profile.get("eeo") if isinstance(profile.get("eeo"), Mapping) else {}
+    raw = profile.get(key)
+    if raw is None and key in eeo:
+        raw = eeo.get(key)
+    if isinstance(raw, bool):
+        return "Yes" if raw else "No"
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
 
 
 def unreadable_posting_reason(http_status: int | None, title: str, text: str) -> str | None:
@@ -137,6 +602,7 @@ class JobCard:
     duration: str
     programs: str
     href: str
+    resolved_href: str = ""
 
     @property
     def legacy_key(self) -> str:
@@ -154,7 +620,9 @@ def canonical_href(href: str) -> str:
     href = href.strip()
     if not href or href.startswith(("#", "javascript:")) or href == "about:blank":
         return ""
-    parts = urlsplit(href)
+    parts = split_url(href)
+    if parts is None:
+        return ""
     path = _JSESSIONID.sub("", parts.path)
     path = path.rstrip("/") or ("/" if path else "")
     params = parse_qsl(parts.query, keep_blank_values=True)
@@ -457,6 +925,7 @@ def parse_card(raw: Mapping) -> JobCard:
         duration=found.get("duration", ""),
         programs=found.get("programs", ""),
         href=str(raw.get("href", "")),
+        resolved_href=str(raw.get("resolvedHref", "")).strip(),
     )
 
 

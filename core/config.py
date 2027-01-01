@@ -1,6 +1,7 @@
 """Environment-driven settings. Secrets and personal URLs resolve from .env only."""
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -10,7 +11,10 @@ from dotenv import load_dotenv
 
 from core.errors import ConfigError
 
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
+EDUCATION_LEVELS: tuple[str, ...] = ("undergraduate", "masters", "phd")
+DEFAULT_EDUCATION_LEVEL = "undergraduate"
 _YEAR_SEASON = re.compile(r"^\d{4}\s*,\s*[A-Za-z]+$")
 DEFAULT_SKIP_KEYWORDS_PATTERN = (
     r"\b(?:sales|marketing|retail|merchandising|customer\s+service|account\s+executive"
@@ -245,11 +249,28 @@ def load_coop_settings(env_file: Path | None = None) -> CoopSettings:
     )
 
 
-def load_profile(path: Path) -> dict:
+def load_profile(path: Path) -> dict[str, object]:
     if not path.exists():
         raise ConfigError(f"{path} not found. Copy data/profile.template.json to data/profile.json.")
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path} must contain a JSON object.")
+    raw_level = data.get("education_level")
+    if raw_level is None or (isinstance(raw_level, str) and not raw_level.strip()):
+        logger.warning(
+            "Profile %s is missing 'education_level'; treating it as %r.",
+            path,
+            DEFAULT_EDUCATION_LEVEL,
+        )
+        data["education_level"] = DEFAULT_EDUCATION_LEVEL
+    elif not isinstance(raw_level, str) or raw_level.strip().lower() not in EDUCATION_LEVELS:
+        raise ConfigError(
+            f"education_level in {path} must be one of {', '.join(EDUCATION_LEVELS)}, got {raw_level!r}."
+        )
+    else:
+        data["education_level"] = raw_level.strip().lower()
+    return data
 
 
 @dataclass(frozen=True)

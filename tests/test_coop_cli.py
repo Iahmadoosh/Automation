@@ -32,6 +32,26 @@ def test_unattended_rejects_anything_that_would_prompt(argv):
     assert exit_.value.code == 2
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run", "--live", "--approve", "auto"],
+        ["run", "--live", "--yes"],
+        ["run", "--unattended", "--live", "--approve", "auto", "--expand", "no"],
+        ["run", "--unattended", "--live", "--yes", "--expand", "no"],
+        ["run", "--approve", "auto"],
+    ],
+)
+def test_automatic_submission_flags_exit_with_a_clear_message(argv, monkeypatch, capsys):
+    monkeypatch.setattr(coop, "load_coop_settings", lambda: pytest.fail("nothing may start"))
+    with pytest.raises(SystemExit) as exit_:
+        coop.main(argv)
+    assert exit_.value.code == 2
+    error = capsys.readouterr().err
+    assert "automatic submission is disabled" in error
+    assert "terminal" in error and "--approve phone" in error
+
+
 def test_short_reason_drops_tokens_passwords_and_evidence_paths():
     exc = LayoutChangedError(
         "Login page https://login.microsoftonline.com/x/oauth2?code=SECRET&state=1 kept pw-123 "
@@ -54,6 +74,11 @@ def test_phone_approval_needs_telegram():
     with pytest.raises(coop.ConfigError, match="TELEGRAM_BOT_TOKEN"):
         coop._make_approver("phone", None)
     assert coop._make_approver("terminal", None) is None
+
+
+def test_auto_approver_is_a_configuration_error():
+    with pytest.raises(coop.ConfigError, match="automatic submission is disabled"):
+        coop._make_approver("auto", None)
 
 
 def test_min_fit_cli_override_and_bounds():

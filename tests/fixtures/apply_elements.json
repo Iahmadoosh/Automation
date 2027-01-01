@@ -1,0 +1,92 @@
+[
+  {
+    "index": 0,
+    "tag": "button",
+    "role": "",
+    "text": "Accept",
+    "href": "",
+    "in_posting_container": false,
+    "in_iframe": false
+  },
+  {
+    "index": 1,
+    "tag": "a",
+    "role": "",
+    "text": "Locations",
+    "href": "/locations",
+    "in_posting_container": false,
+    "in_iframe": false
+  },
+  {
+    "index": 2,
+    "tag": "a",
+    "role": "",
+    "text": "Sign in",
+    "href": "/signin",
+    "in_posting_container": false,
+    "in_iframe": false
+  },
+  {
+    "index": 3,
+    "tag": "a",
+    "role": "",
+    "text": "View All Jobs",
+    "href": "/jobs",
+    "in_posting_container": true,
+    "in_iframe": false
+  },
+  {
+    "index": 4,
+    "tag": "div",
+    "role": "button",
+    "text": "Apply now",
+    "href": "",
+    "in_posting_container": true,
+    "in_iframe": false
+  },
+  {
+    "index": 5,
+    "tag": "button",
+    "role": "",
+    "text": "Add to cart",
+    "href": "",
+    "in_posting_container": true,
+    "in_iframe": false
+  },
+  {
+    "index": 6,
+    "tag": "button",
+    "role": "",
+    "text": "Save",
+    "href": "",
+    "in_posting_container": true,
+    "in_iframe": false
+  },
+  {
+    "index": 7,
+    "tag": "button",
+    "role": "",
+    "text": "Share",
+    "href": "",
+    "in_posting_container": true,
+    "in_iframe": false
+  },
+  {
+    "index": 8,
+    "tag": "a",
+    "role": "",
+    "text": "Apply now",
+    "href": "/careers",
+    "in_posting_container": true,
+    "in_iframe": false
+  },
+  {
+    "index": 9,
+    "tag": "button",
+    "role": "",
+    "text": "Apply now",
+    "href": "",
+    "in_posting_container": false,
+    "in_iframe": false
+  }
+]
